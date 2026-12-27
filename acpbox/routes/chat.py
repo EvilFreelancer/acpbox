@@ -23,6 +23,12 @@ from acpbox.schemas import CreateChatCompletionRequest, CreateChatCompletionResp
 
 router = APIRouter(prefix="/v1/chat/completions", tags=["Chat"])
 
+_MISSING_TOOL_CALL = "Agent did not produce a valid tool call required by tool_choice"
+
+
+def _requires_tool_call(tool_choice: str | dict[str, Any] | None) -> bool:
+    return tool_choice == "required" or isinstance(tool_choice, dict)
+
 
 def _sse_data(obj: dict) -> str:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
@@ -35,6 +41,11 @@ async def create_chat_completion(
 ):
     """POST /v1/chat/completions: use per-worker ACP runner, session/prompt, return chat completion or SSE stream."""
     tools_dump = [t.model_dump() for t in body.tools] if body.tools else None
+    if _requires_tool_call(body.tool_choice) and not tools_dump:
+        raise HTTPException(
+            status_code=400,
+            detail=openai_error_body("tool_choice requires at least one tool", "invalid_input"),
+        )
     allowed_tool_names = resolve_allowed_tool_names(tools_dump, body.tool_choice)
     if allowed_tool_names is not None and not allowed_tool_names:
         forced_fn = body.tool_choice.get("function") if isinstance(body.tool_choice, dict) else None
@@ -78,13 +89,16 @@ async def create_chat_completion(
             status_code=503,
             detail=openai_error_body(str(e), "server_error"),
         ) from e
-    return acp_aggregated_text_to_chat_completion(
+    completion = acp_aggregated_text_to_chat_completion(
         text,
         body.model,
         finish_reason=stop_reason,
         acp_raw=acp_updates,
         allowed_tool_names=allowed_tool_names,
     )
+    if _requires_tool_call(body.tool_choice) and not completion.choices[0].message.tool_calls:
+        raise HTTPException(status_code=503, detail=openai_error_body(_MISSING_TOOL_CALL, "server_error"))
+    return completion
 
 
 async def _chat_completion_stream(
@@ -112,6 +126,9 @@ async def _chat_completion_stream(
             status_code=503,
             detail=openai_error_body(str(e), "server_error"),
         ) from e
+
+    if first_evt is None and _requires_tool_call(body.tool_choice):
+        raise HTTPException(status_code=503, detail=openai_error_body(_MISSING_TOOL_CALL, "server_error"))
 
     async def sse_body():
         role_sent = False
@@ -191,6 +208,10 @@ async def _chat_completion_stream(
             rendered: list[str] = []
             if parser is not None:
                 rendered.extend(render_parsed_events(parser.finish()))
+            if _requires_tool_call(body.tool_choice) and tool_call_index == 0:
+                rendered.append(_sse_data({"error": openai_error_body(_MISSING_TOOL_CALL, "server_error")}))
+                rendered.append("data: [DONE]\n\n")
+                return rendered
             if not role_sent:
                 rendered.append(role_chunk())
                 role_sent = True

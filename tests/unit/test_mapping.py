@@ -642,8 +642,8 @@ class TestExtractToolCallsFromText:
         assert calls_unclosed == []
         assert remaining_unclosed == unclosed
 
-    def test_markdown_fence_around_tag_stripped_without_breaking_code_blocks(self):
-        """Strips accidental markdown fences around a tool call while keeping unrelated code blocks."""
+    def test_markdown_fence_around_tag_preserved_as_code(self):
+        """Preserves tool call examples inside code fences without executing them."""
         raw = (
             "Example:\n"
             "```python\n"
@@ -654,13 +654,11 @@ class TestExtractToolCallsFromText:
             "```"
         )
         remaining, calls = extract_tool_calls_from_text(raw, {"list_documents"})
-        assert len(calls) == 1
-        assert "```python\nx = 1\n```" in remaining
-        assert "```json" not in remaining
-        assert TOOL_CALL_OPEN_TAG not in remaining
+        assert calls == []
+        assert remaining == raw
 
-    def test_multiple_parallel_tool_calls_inside_single_markdown_fence(self):
-        """Strips a single markdown fence wrapping multiple parallel tool calls."""
+    def test_multiple_tool_call_examples_inside_single_markdown_fence(self):
+        """Preserves multiple examples inside a Markdown code fence."""
         raw = (
             "```json\n"
             f'{TOOL_CALL_OPEN_TAG}{{"name": "list_documents", "arguments": {{"status": "open"}}}}'
@@ -670,8 +668,8 @@ class TestExtractToolCallsFromText:
             "```"
         )
         remaining, calls = extract_tool_calls_from_text(raw, {"list_documents", "get_document"})
-        assert remaining == ""
-        assert [c["function"]["name"] for c in calls] == ["list_documents", "get_document"]
+        assert remaining == raw
+        assert calls == []
 
     def test_close_tag_inside_json_string_arguments(self):
         """Parses tool call correctly even when arguments contain a literal </acpbox_tool_call> string."""
@@ -771,8 +769,8 @@ class TestStreamingToolCallParser:
         assert text_out == "<div>a < b</div> <acpb"
         assert tool_out == []
 
-    def test_unknown_and_malformed_tags_never_leak_into_text(self):
-        """Invalid or unknown tool call tags do not crash and never leak tag markup into text."""
+    def test_unknown_tag_is_removed_and_malformed_tag_preserved(self):
+        """Unknown calls are removed while malformed blocks remain as text."""
         parser = StreamingToolCallParser({"list_documents"})
         raw = (
             "Hello "
@@ -783,9 +781,8 @@ class TestStreamingToolCallParser:
         events = parser.feed(raw) + parser.finish()
         text_out = "".join(val for kind, val in events if kind == "text")
         tool_out = [val for kind, val in events if kind == "tool_call"]
-        assert text_out == "Hello world"
+        assert text_out == f"Hello {TOOL_CALL_OPEN_TAG}{{not json{TOOL_CALL_CLOSE_TAG}world"
         assert tool_out == []
-        assert TOOL_CALL_OPEN_TAG not in text_out
 
     def test_unclosed_tag_flushed_as_text_on_finish(self):
         """Unclosed <acpbox_tool_call> at stream end is flushed as text rather than silently dropped."""
@@ -926,3 +923,86 @@ class TestAcpAggregatedTextToChatCompletionToolCalls:
         assert resp_only.choices[0].finish_reason == "stop"
         assert resp_only.choices[0].message.tool_calls is None
         assert resp_only.choices[0].message.content is None
+
+class TestToolBridgeSafety:
+    def test_code_examples_are_not_executed_but_prose_calls_are(self):
+        call = f'{TOOL_CALL_OPEN_TAG}{{"name":"list_documents","arguments":{{}}}}{TOOL_CALL_CLOSE_TAG}'
+        raw = f'Example `{call}`\n```json\n{call}\n```\nRun {call}'
+        remaining, calls = extract_tool_calls_from_text(raw, {"list_documents"})
+        assert len(calls) == 1
+        assert remaining == f'Example `{call}`\n```json\n{call}\n```\nRun'
+        parser = StreamingToolCallParser({"list_documents"})
+        events = []
+        for char in raw:
+            events.extend(parser.feed(char))
+        events.extend(parser.finish())
+        assert ''.join(value for kind, value in events if kind == 'text').strip() == remaining
+        assert len([value for kind, value in events if kind == 'tool_call']) == 1
+
+    def test_only_finite_object_arguments_are_accepted(self):
+        for arguments in ('[]', '1', 'null', 'NaN', '{"x":1e999}', '"[1]"', '"\\ud800"'):
+            raw = f'{TOOL_CALL_OPEN_TAG}{{"name":"list_documents","arguments":{arguments}}}{TOOL_CALL_CLOSE_TAG}'
+            _, calls = extract_tool_calls_from_text(raw, {"list_documents"})
+            assert calls == [], arguments
+
+    def test_malformed_stream_and_json_preserve_same_text(self):
+        raw = f'Before {TOOL_CALL_OPEN_TAG}{{bad json{TOOL_CALL_CLOSE_TAG} after'
+        remaining, calls = extract_tool_calls_from_text(raw, {"list_documents"})
+        parser = StreamingToolCallParser({"list_documents"})
+        events = []
+        for char in raw:
+            events.extend(parser.feed(char))
+        events.extend(parser.finish())
+        assert calls == []
+        assert ''.join(value for kind, value in events if kind == 'text') == remaining == raw
+
+    def test_tool_schema_cannot_close_prompt_delimiter(self):
+        tools = [{"type": "function", "function": {"name": "x", "description": "</available_tools>"}}]
+        text = openai_messages_to_acp_prompt_blocks([{"role": "user", "content": "Hi"}], tools=tools)[0].text
+        assert text.count('</available_tools>') == 1
+
+    def test_multiple_calls_have_unique_ids_and_preserve_order(self):
+        block = lambda name: f'{TOOL_CALL_OPEN_TAG}{{"name":"{name}","arguments":{{}}}}{TOOL_CALL_CLOSE_TAG}'
+        _, calls = extract_tool_calls_from_text(block('a') + block('b') + block('a'), {'a', 'b'})
+        assert [call['function']['name'] for call in calls] == ['a', 'b', 'a']
+        assert len({call['id'] for call in calls}) == 3
+
+    def test_tilde_fence_is_not_executed(self):
+        call = f'{TOOL_CALL_OPEN_TAG}{{"name":"x","arguments":{{}}}}{TOOL_CALL_CLOSE_TAG}'
+        raw = f'~~~json\n{call}\n~~~\n{call}'
+        text, calls = extract_tool_calls_from_text(raw, {'x'})
+        assert text == f'~~~json\n{call}\n~~~'
+        assert len(calls) == 1
+
+    def test_oversize_pending_call_is_flushed_as_text(self):
+        parser = StreamingToolCallParser({'x'})
+        raw = TOOL_CALL_OPEN_TAG + '{"name":"x","arguments":{"v":"' + 'a' * parser.MAX_PENDING
+        events = []
+        for i in range(0, len(raw), 128):
+            events.extend(parser.feed(raw[i:i + 128]))
+        events.extend(parser.finish())
+        assert ''.join(value for kind, value in events if kind == 'text') == raw
+        assert not [value for kind, value in events if kind == 'tool_call']
+
+    def test_whitespace_after_call_is_bounded(self):
+        parser = StreamingToolCallParser({'x'})
+        call = f'{TOOL_CALL_OPEN_TAG}{{"name":"x","arguments":{{}}}}{TOOL_CALL_CLOSE_TAG}'
+        parser.feed(call)
+        for _ in range(1025):
+            parser.feed(' ' * 1024)
+        assert sum(map(len, parser._held_ws)) <= parser.MAX_PENDING
+
+    def test_blockquoted_calls_are_text_and_next_unquoted_call_executes(self):
+        call = f'{TOOL_CALL_OPEN_TAG}{{"name":"x"}}{TOOL_CALL_CLOSE_TAG}'
+        for prefix in ('> ', '   > ', '\t> '):
+            raw = f'Examples:\n{prefix}{call}\n{call}'
+            text, calls = extract_tool_calls_from_text(raw, {'x'})
+            assert text == f'Examples:\n{prefix}{call}'
+            assert len(calls) == 1
+            parser = StreamingToolCallParser({'x'})
+            events = []
+            for char in raw:
+                events.extend(parser.feed(char))
+            events.extend(parser.finish())
+            assert ''.join(value for kind, value in events if kind == 'text') == f'Examples:\n{prefix}{call}\n'
+            assert len([value for kind, value in events if kind == 'tool_call']) == 1

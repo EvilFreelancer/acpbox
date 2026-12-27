@@ -631,3 +631,123 @@ def test_chat_completion_forced_tool_choice_unknown_tool_returns_400(client, mon
         assert err["code"] == "invalid_input"
         assert "not_declared" in err["message"]
     assert called is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("extra", [
+    {"tools": [{"type": "function", "function": {"name": ""}}]},
+    {"tools": [{"type": "function", "function": {"name": "bad name"}}]},
+    {"tools": [{"type": "function", "function": {"name": "a" * 65}}]},
+    {"tools": [{"type": "function", "function": {"name": "valid", "strict": True}}]},
+    {"tool_choice": "invalid"},
+    {"tool_choice": {}},
+    {"tool_choice": {"type": "other", "function": {"name": "valid"}}},
+    {"tool_choice": {"type": "function", "function": {}}},
+])
+def test_chat_invalid_tool_requests_rejected_before_runner(client, monkeypatch, stream, extra):
+    """Invalid tool requests fail validation before starting a turn."""
+    async def fail_if_called(*args, **kwargs):
+        raise AssertionError("runner should not be called")
+
+    monkeypatch.setattr(client.app.state.runner, "run_turn", fail_if_called)
+    monkeypatch.setattr(client.app.state.runner, "run_turn_stream", fail_if_called)
+    response = client.post("/v1/chat/completions", json={
+        "model": "my-agent", "messages": [{"role": "user", "content": "Hi"}],
+        "stream": stream, **extra,
+    })
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("tools", [None, []])
+def test_chat_forced_tool_without_tools_rejected_before_runner(client, monkeypatch, stream, tools):
+    """A forced tool must be declared even when tools are absent or empty."""
+    async def fail_if_called(*args, **kwargs):
+        raise AssertionError("runner should not be called")
+
+    monkeypatch.setattr(client.app.state.runner, "run_turn", fail_if_called)
+    monkeypatch.setattr(client.app.state.runner, "run_turn_stream", fail_if_called)
+    response = client.post("/v1/chat/completions", json={
+        "model": "my-agent", "messages": [{"role": "user", "content": "Hi"}],
+        "stream": stream, "tools": tools,
+        "tool_choice": {"type": "function", "function": {"name": "valid"}},
+    })
+    assert response.status_code in (400, 422)
+
+
+@pytest.mark.parametrize("choice", [None, "auto", "none", "required", {
+    "type": "function", "function": {"name": "a-A_9"},
+}])
+def test_chat_tool_request_accepts_supported_options(choice):
+    """Supported choices, valid function names, and non-strict schemas remain valid."""
+    from acpbox.schemas import CreateChatCompletionRequest
+
+    request = CreateChatCompletionRequest.model_validate({
+        "model": "my-agent", "messages": [{"role": "user", "content": "Hi"}],
+        "tools": [{"type": "function", "function": {"name": "a-A_9", "strict": False}}],
+        "tool_choice": choice,
+    })
+    assert request.tool_choice == choice
+
+@pytest.mark.parametrize('choice', ['required', {'type': 'function', 'function': {'name': 'x'}}])
+@pytest.mark.parametrize('stream', [False, True])
+def test_required_tool_without_valid_call_returns_error(client, monkeypatch, choice, stream):
+    """A required call must not finish successfully when the agent only emits prose."""
+    async def turn(*args, **kwargs):
+        return ('No call', 'end_turn', [])
+
+    async def stream_turn(*args, **kwargs):
+        yield ('text', 'No call')
+        yield ('done', 'end_turn')
+
+    monkeypatch.setattr(client.app.state.runner, 'run_turn', turn)
+    monkeypatch.setattr(client.app.state.runner, 'run_turn_stream', stream_turn)
+    response = client.post('/v1/chat/completions', json={
+        'model': 'my-agent', 'messages': [{'role': 'user', 'content': 'Hi'}],
+        'tools': [{'type': 'function', 'function': {'name': 'x'}}],
+        'tool_choice': choice, 'stream': stream,
+    })
+    if stream:
+        assert response.status_code == 200
+        parts = _parse_sse_chat_chunks(response)
+        assert parts[-1]['error']['code'] == 'server_error'
+        assert response.text.rstrip().endswith('data: [DONE]')
+    else:
+        assert response.status_code == 503
+        assert response.json()['error']['code'] == 'server_error'
+
+@pytest.mark.parametrize('choice', ['required', {'type': 'function', 'function': {'name': 'x'}}])
+@pytest.mark.parametrize('tools', [None, []])
+def test_missing_required_tools_is_invalid_input(client, choice, tools):
+    body = {'model': 'my-agent', 'messages': [{'role': 'user', 'content': 'Hi'}], 'tool_choice': choice}
+    if tools is not None:
+        body['tools'] = tools
+    response = client.post('/v1/chat/completions', json=body)
+    assert response.status_code == 400
+    assert response.json()['error']['code'] == 'invalid_input'
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_blockquoted_code_example_is_not_tool_call(client, monkeypatch, stream):
+    call = '<acpbox_tool_call>{"name":"x","arguments":{}}</acpbox_tool_call>'
+    raw = f'> ```json\n> {call}\n> ```'
+    async def turn(*args, **kwargs):
+        return (raw, 'end_turn', [])
+    async def stream_turn(*args, **kwargs):
+        for char in raw:
+            yield ('text', char)
+        yield ('done', 'end_turn')
+    monkeypatch.setattr(client.app.state.runner, 'run_turn', turn)
+    monkeypatch.setattr(client.app.state.runner, 'run_turn_stream', stream_turn)
+    response = client.post('/v1/chat/completions', json={
+        'model': 'my-agent', 'messages': [{'role': 'user', 'content': 'Hi'}],
+        'tools': [{'type': 'function', 'function': {'name': 'x'}}], 'stream': stream,
+    })
+    assert response.status_code == 200
+    if stream:
+        chunks = _parse_sse_chat_chunks(response)
+        assert ''.join(c['choices'][0]['delta'].get('content', '') for c in chunks) == raw
+        assert not any('tool_calls' in c['choices'][0]['delta'] for c in chunks)
+    else:
+        message = response.json()['choices'][0]['message']
+        assert message['content'] == raw
+        assert 'tool_calls' not in message
