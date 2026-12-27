@@ -28,8 +28,10 @@ The list of "models" is the list of **agent operating modes** (ACP `session/new`
 - When `tools` is non-empty and `tool_choice` is not `"none"`, the gateway prepends an OpenAI tool-bridge instruction block containing the declared tool schemas inside `<available_tools>...</available_tools>` and the active `tool_choice` policy (`"auto"`, `"required"`, or a forced `{"type": "function", "function": {"name": "..."}}`). If `metadata.model` is set, the `model: <value>` line stays first.
 - The ACP agent emits external tool calls as `<acpbox_tool_call>{"name": "<tool_name>", "arguments": {...}}</acpbox_tool_call>` blocks. Only allowed tool names are accepted (all declared `tools`, narrowed to the forced function when `tool_choice` specifies one); valid tagged blocks for disallowed tools are stripped from assistant content in both streaming and non-streaming modes. If `tool_choice` forces a function name not declared in `tools`, the gateway returns **400** (`invalid_input`).
 - **Non-stream (`stream: false`):** Matched tool-call blocks are parsed into `choices[0].message.tool_calls` (`id`, `type: "function"`, `function: { name, arguments }`), stripped from `choices[0].message.content` (becoming `null` if no prose remains), and `choices[0].finish_reason` is set to `"tool_calls"`. When no tool calls are emitted, `tool_calls` is omitted from `choices[0].message`.
-- **Streaming (`stream: true`):** An incremental parser streams plain text immediately while buffering only potential `<acpbox_tool_call>` prefixes/blocks so raw tags never leak into `delta.content`. Each parsed call is emitted as a chunk with `choices[0].delta.tool_calls: [{"index": N, "id", "type": "function", "function": {"name", "arguments"}}]` and the terminal chunk sets `finish_reason: "tool_calls"`.
-- When `tools` is omitted/empty or `tool_choice` is `"none"`, no bridge instructions are added, `<acpbox_tool_call>` tags are not parsed, and streaming uses zero buffering.
+- **Streaming (`stream: true`):** An incremental parser streams plain text immediately while buffering only potential `<acpbox_tool_call>` prefixes/blocks until the parser can distinguish calls from ordinary text. Each parsed call is emitted as a chunk with `choices[0].delta.tool_calls: [{"index": N, "id", "type": "function", "function": {"name", "arguments"}}]` and the terminal chunk sets `finish_reason: "tool_calls"`.
+- `required` and forced choices need at least one declared tool (400 `invalid_input` otherwise). If the agent fails to produce a permitted call, the gateway returns 503 `server_error` or, after SSE starts, an `error` event followed by `[DONE]`. Invalid choices, invalid function names and unsupported `strict: true` fail request validation (422).
+- Arguments must decode to a JSON object with finite numbers. The parser preserves malformed or unfinished blocks as text. It treats inline backticks, fenced examples and lines quoted with `>` as text. Pending calls and post-call whitespace are each limited to 1,048,576 characters; overflow is emitted as text. These checks do not implement a full Markdown grammar or prevent prompt injection. Clients must validate arguments against their own schemas and authorize each action before executing it. ACPBox does not execute client functions. The prompt cannot disable the agent's own tools; enforce that policy in the agent or sandbox.
+- When `tools` is omitted/empty with no required choice or `tool_choice` is `"none"`, no bridge instructions are added, `<acpbox_tool_call>` tags are not parsed, and streaming uses zero buffering.
 
 **Non-stream response:** Aggregated text from `session/update` (agent_message_chunk) becomes the assistant message. One choice, `finish_reason` from ACP `stopReason`. `usage` is zero if ACP does not provide token counts. The JSON body may include **`acp`**: `{ "steps": [ ... ] }` where each step is either `{ "type": "reasoning", "text": "<merged agent_thought_chunk text in order>" }` or `{ "type": "command", "tool_call_id", "title", "kind", "status", "command", "description", "output", "exit_code" }` (one row per tool, fields merged from `tool_call` / `tool_call_update`). Streaming noise such as `usage_update`, mode updates, and `plan` is omitted. Omitted or null when there are no steps.
 
@@ -52,7 +54,7 @@ The list of "models" is the list of **agent operating modes** (ACP `session/new`
 
 ## Agent Config (permissions management)
 
-The gateway detects the agent type from `acp.command` and manages its native config file. This allows changing agent permissions at runtime through the API; changes apply to all future requests because each request creates a new ACP session that re-reads the config.
+The gateway detects the agent type from `acp.command` and manages its native config file. The API reports file contents, not the effective policy of a running process. Reload behavior depends on the agent.
 
 ### Agent detection
 
@@ -208,6 +210,8 @@ Pattern permissions like `Bash(git *)` are preserved as-is in the key.
   }
 }
 ```
+
+For `agy`, explicitly load the workspace file with `--settings` and restart workers after edits. See [deployment](deployment.md#antigravity-cli-agy). Standard presets include `unsandboxed(*)`. The adapter rejects symlink paths and serializes updates across gateway workers. Protect `/v1/agent/*` from untrusted callers.
 
 Pattern rules like `command(git *)`, `write_file(src/)`, `read_file(.env)`, and `mcp(linter/*)` are preserved as-is in the key. When a rule appears in multiple lists on disk, native precedence (`deny` > `ask` > `allow`) applies.
 

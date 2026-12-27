@@ -20,11 +20,11 @@ Covers the ACP transport, OpenAI <-> ACP translation, agent config adapters, con
 ## `acp_stdio.py` - ACP transport (`AcpRunner`)
 
 - **Framing.** One JSON-RPC 2.0 object per line, UTF-8, `json.dumps(..., ensure_ascii=False)` without embedded newlines. Reads use `readuntil(b"\n")` with the stream limit `_MAX_JSON_LINE` (32 MiB), because agents send very large lines such as tool lists.
-- **Lifecycle.** `start()` spawns the command with `cwd` = resolved workspace and `env` = process environment merged with `acp.env`, then sends `initialize` once. `stop()` sends SIGTERM, waits 5 s, then SIGKILL, and finishes the stderr drain task.
+- **Lifecycle.** `start()` spawns the command with `cwd` = resolved `acp.spawn_cwd` (default: resolved workspace) and `env` = process environment merged with `acp.env`, then sends `initialize` once. `stop()` sends SIGTERM, waits 5 s, then SIGKILL, and finishes the stderr drain task.
 - **Concurrency.** Public methods (`get_agent_models`, `run_turn`, `run_turn_stream`) take `self._lock` and delegate to `_*_unsafe` methods. New operations follow the same pattern; two requests must never interleave on the pipes.
 - **Request ids.** `_next_id` grows after every request the gateway sends. Responses are matched by id; messages with a `method` are notifications or agent-to-client requests.
 - **Turns.** `agent_message_chunk` text is the assistant reply. Every other `session/update` kind is collected (`run_turn`) or yielded as `("session", {...})` (`run_turn_stream`). The turn ends with the `session/prompt` response and its `stopReason`.
-- **Agent-to-client requests** (`session/request_permission` today, `fs/*` or `terminal/*` if capabilities are ever advertised) must receive a reply that validates against the matching model in `acp.schema`. An unanswered or malformed reply can stall or break the turn.
+- **Agent-to-client requests** (`session/request_permission` today, `fs/*` or `terminal/*` if capabilities are ever advertised) must receive a reply that validates against the matching model in `acp.schema`. Cancel permission requests by default; only the explicit `allow_once` policy may select a matching, offered one-time option.
 - **Errors.** Raise `AcpStdioError` with a readable message on EOF, timeout, JSON-RPC error, or missing `sessionId`. Every read from stdout has a timeout.
 - **stderr.** Modes `inherit`, `pipe`, `devnull` come from config; in `pipe` mode the stream must always be drained or the child blocks.
 - Module-level `get_agent_models()` and `run_single_turn()` spawn a process per call. They are not used by the app and must not appear in request paths.

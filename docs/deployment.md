@@ -23,7 +23,7 @@ docker run --rm -e AGENTS=opencode acpbox
 docker run --rm -e AGENTS=cursor acpbox
 docker run --rm -e AGENTS=claude acpbox
 docker run --rm -e AGENTS=codex acpbox
-docker run --rm -e AGENTS=agy acpbox
+docker run --rm -e AGENTS=agy -e ACPBOX_ACP_COMMAND='["agy","acp"]' acpbox
 docker run --rm -e AGENTS=opencode,cursor acpbox
 docker run --rm -e AGENTS=opencode,claude acpbox
 docker run --rm -e AGENTS=opencode,codex acpbox
@@ -119,10 +119,12 @@ The OpenCode binary in the image lives under `/home/user/.opencode/bin`, so thes
 
 ### Antigravity CLI (`agy`)
 
-Antigravity CLI authenticates with Google OAuth rather than a static API key:
+The optional installer downloads and runs a vendor script at startup. The script can change and currently requires glibc on Linux, not Alpine/musl. For reproducible deployments, supply a verified binary in the image instead.
 
-- Run `agy acp --login` once (on the host or inside the container) to complete the interactive OAuth flow.
+- Use `agy login` (or `agy login --no-browser`) and verify `agy login --status` as the user running the agent.
 - For Docker, bind-mount host `~/.gemini` into `/home/user/.gemini` (read-write so OAuth tokens can refresh) and set `ACPBOX_ACP_COMMAND='["agy","acp"]'`.
+
+The [CLI](https://antigravity.google/docs/cli/reference/) reads `~/.gemini/antigravity-cli/settings.json` by default. ACPBox edits a separate file under the workspace and never writes to the global profile. To use the workspace file, first create it with trusted settings, then pass its absolute path through `--settings`, for example `ACPBOX_ACP_COMMAND='["agy","acp","--settings","/workspace/.gemini/antigravity-cli/settings.json"]'`. Restart workers after changes. Do not load settings from an untrusted checkout. The adapter requires POSIX directory operations and advisory locking.
 
 ## Environment variables in the container
 
