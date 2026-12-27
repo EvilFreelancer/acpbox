@@ -1,5 +1,6 @@
 """Regression checks for release permissions and the refs used by privileged jobs."""
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -20,14 +21,15 @@ def _workflow(name: str) -> dict[str, Any]:
 def test_fork_merge_releases_from_base_repository() -> None:
     """Only a merged PR can trigger automatic tagging with the base repository token."""
     workflow = _workflow("tag-on-merge")
-    assert workflow["on"].get("pull_request_target") == {"types": ["closed"], "branches": ["main"]}
-    assert set(workflow["on"]) == {"pull_request_target", "workflow_dispatch"}
+    assert workflow["on"].get("push") == {"branches": ["main"]}
+    assert set(workflow["on"]) == {"push", "workflow_dispatch"}
     job = workflow["jobs"]["tag-version"]
-    assert job["permissions"] == {"contents": "write"}
-    assert "github.event.pull_request.merged == true" in job["if"]
+    assert job["permissions"] == {"contents": "write", "pull-requests": "read"}
     assert "github.ref == 'refs/heads/main'" in job["if"]
     checkout = job["steps"][0]["with"]
-    assert "github.event.pull_request.merge_commit_sha" in checkout["ref"]
+    assert checkout["ref"] == "${{ github.sha }}"
+    check = next(step for step in job["steps"] if step.get("id") == "check")
+    assert check["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert "pull_request.head" not in str(workflow)
 
 
@@ -104,13 +106,51 @@ def test_publish_only_matching_main_tag(repo: Path, name: str) -> None:
     assert _run(repo, guard, TAG="v1.2.4").returncode != 0
 
 
+def test_push_requires_exact_merged_pr_and_fails_on_api_error(repo: Path) -> None:
+    """The push may come from a fork merge, but an associated PR alone is not sufficient."""
+    steps = _workflow("tag-on-merge")["jobs"]["tag-version"]["steps"]
+    check = next(step for step in steps if step.get("id") == "check")
+    gh = repo / "gh"
+    gh.write_text(
+        '#!/bin/bash -e\n'
+        '[[ "$*" == *"--paginate"* && "$*" == *"repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls"* ]]\n'
+        'echo "[]"\ncat response.json\nexit "${API_STATUS:-0}"\n'
+    )
+    gh.chmod(0o755)
+    env = {
+        "PATH": f"{repo}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REPOSITORY": "owner/project", "GITHUB_SHA": "abc123",
+    }
+    base = {"ref": "main", "repo": {"full_name": "owner/project"}}
+    merged = {
+        "merged_at": "2026-01-01T00:00:00Z", "base": base, "merge_commit_sha": "abc123",
+        "head": {"repo": {"full_name": "fork/project"}},
+    }
+    for prs, skip in [
+        ([], "true"),
+        ([{**merged, "merged_at": None}], "true"),
+        ([{**merged, "base": {**base, "ref": "dev"}}], "true"),
+        ([{**merged, "base": {**base, "repo": {"full_name": "other/project"}}}], "true"),
+        ([{**merged, "merge_commit_sha": "different"}], "true"),
+        ([{**merged, "merged_at": None}, merged], "false"),
+    ]:
+        (repo / "response.json").write_text(json.dumps(prs))
+        _run(repo, check, **env).check_returncode()
+        assert (repo / "output").read_text().strip() == f"skip={skip}"
+
+    # Even a matching page must not authorize a release if the API call later fails.
+    (repo / "response.json").write_text(json.dumps([merged]))
+    assert _run(repo, check, API_STATUS="1", **env).returncode != 0
+    assert not (repo / "output").read_text()
+
+
 def test_only_release_tags_suppress_tagging(repo: Path) -> None:
     """An unrelated tag must not prevent a release; a retry must skip a published version."""
     steps = _workflow("tag-on-merge")["jobs"]["tag-version"]["steps"]
     check = next(step for step in steps if step.get("id") == "check")
     for tag, skip in [("checkpoint", "false"), ("v1.2.3", "true")]:
         _git(repo, "tag", tag)
-        _run(repo, check).check_returncode()
+        _run(repo, check, GITHUB_EVENT_NAME="workflow_dispatch").check_returncode()
         assert (repo / "output").read_text().strip() == f"skip={skip}"
 
 

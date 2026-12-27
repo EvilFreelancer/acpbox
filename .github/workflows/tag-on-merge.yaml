@@ -5,9 +5,8 @@
 name: Tag release on merge
 
 on:
-  # Fork pull_request runs get a read-only token. Never check out the PR head here.
-  pull_request_target:
-    types: [closed]
+  # Run in the base repository after the merge, including for PRs from forks.
+  push:
     branches:
       - main
   workflow_dispatch:
@@ -23,12 +22,10 @@ jobs:
     concurrency:
       group: acpbox-release-tag
       queue: max
-    if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true &&
-       github.event.pull_request.merge_commit_sha != '')
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: write
+      pull-requests: read
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       skip: ${{ steps.check.outputs.skip }}
@@ -38,15 +35,27 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: ${{ github.sha }}
 
       - name: Verify the release commit is on main
         run: |
           git merge-base --is-ancestor HEAD origin/main || { echo '::error::Commit is not on main'; exit 1; }
 
-      - name: Check if commit already has a release tag
+      - name: Check release eligibility
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            merged=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+              jq -s 'any(.[][]; .merged_at != null and .base.ref == "main" and
+                .base.repo.full_name == env.GITHUB_REPOSITORY and .merge_commit_sha == env.GITHUB_SHA)')
+            if [[ "$merged" != true ]]; then
+              echo "No merged PR into main for this push; skipping release."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           if git tag --points-at HEAD | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+'; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "Already tagged. To retry a failed publication, run its publisher with the existing tag."
