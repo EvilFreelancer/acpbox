@@ -62,16 +62,9 @@ class AgentConfigAdapter(ABC):
         """Valid permission values (e.g. allow, deny, ask)."""
         ...
 
-    def apply_preset(self, preset: str) -> dict[str, str]:
-        """Apply a named preset and return the resulting permissions."""
-        vals = self.allowed_values()
-        keys = self.known_permissions()
-        if preset == "allow_all":
-            new = {k: "allow" for k in keys}
-        elif preset == "deny_all":
-            new = {k: "deny" for k in keys}
-        elif preset == "ask_all" and "ask" in vals:
-            new = {k: "ask" for k in keys}
-        else:
+    def apply_preset(self, preset: str, overrides: dict[str, str] | None = None) -> dict[str, str]:
+        """Apply a named preset and any explicit overrides in one write."""
+        value = preset.removesuffix("_all")
+        if value == preset or value not in self.allowed_values():
             raise ValueError(f"Unknown preset: {preset}")
-        return self.set_permissions(new)
+        return self.set_permissions(dict.fromkeys(self.known_permissions(), value) | (overrides or {}))

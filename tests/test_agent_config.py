@@ -4,9 +4,11 @@ import json
 import logging
 import os
 import stat
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncGenerator
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request
@@ -15,6 +17,7 @@ from starlette.testclient import TestClient
 
 from acpbox.agents import create_adapter, detect_agent_type
 from acpbox.agents.agy import AgyAdapter
+from acpbox.agents.base import AgentConfigAdapter
 from acpbox.agents.claude import ClaudeAdapter
 from acpbox.agents.codex import CodexAdapter
 from acpbox.agents.cursor import CursorAdapter
@@ -339,6 +342,71 @@ class TestCursorAdapterUnit:
 # ===================================================================
 
 class TestAgyAdapterUnit:
+    @pytest.mark.parametrize("value", ["allow", "ask", "deny"])
+    def test_preset_covers_unsandboxed_commands(self, tmp_path: Path, value: str) -> None:
+        """Standard presets cover unsandboxed commands as a separate CLI action."""
+        a = AgyAdapter(str(tmp_path))
+        a.apply_preset(f"{value}_all")
+        assert a.get_permissions()["unsandboxed(*)"] == value
+
+    @pytest.mark.parametrize("component", [".gemini", "antigravity-cli", "settings.json"])
+    def test_refuses_symlink_components(self, tmp_path: Path, component: str) -> None:
+        """Neither read nor write settings through symlinks inside the workspace."""
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        a = AgyAdapter(str(workspace))
+        other = AgyAdapter(str(tmp_path / "other"))
+        other.config_path.parent.mkdir(parents=True)
+        other.config_path.write_text('{}')
+        link = next(p for p in (a.config_path, *a.config_path.parents) if p.name == component)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(other.workspace / link.relative_to(workspace))
+        with pytest.raises(OSError):
+            a.get_permissions()
+        with pytest.raises(OSError):
+            a.set_permissions({"command(*)": "allow"})
+        assert not a.is_writable
+        assert other.config_path.read_text() == '{}'
+
+    @pytest.mark.parametrize("raw", ['{', '[]', '{"permissions":[]}', '{"permissions":{"allow":"abc"}}',
+                                     '{"permissions":{"deny":[42]}}'])
+    def test_malformed_config_not_overwritten(self, tmp_path: Path, raw: str) -> None:
+        """Reject corrupt settings on reads and writes without replacing them."""
+        a = AgyAdapter(str(tmp_path))
+        a.config_path.parent.mkdir(parents=True)
+        a.config_path.write_text(raw)
+        with pytest.raises(OSError):
+            a.get_permissions()
+        with pytest.raises(OSError):
+            a.set_permissions({})
+        assert a.config_path.read_text() == raw
+
+    def test_preserves_unknown_permission_keys(self, tmp_path: Path) -> None:
+        """Keep native permission options outside the three managed lists."""
+        a = AgyAdapter(str(tmp_path))
+        a.write_config({"permissions": {"extra": {"enabled": True}}})
+        a.set_permissions({"command(*)": "allow"})
+        a.update_permissions({"command(*)": "deny"})
+        assert a.read_config()["permissions"]["extra"] == {"enabled": True}
+
+    def test_failed_write_preserves_settings(self, tmp_path: Path) -> None:
+        """A serialization failure leaves the old file intact and no temporary files."""
+        a = AgyAdapter(str(tmp_path))
+        a.write_config({"model": "original"})
+        before = a.config_path.read_bytes()
+        with pytest.raises(TypeError):
+            a.write_config({"bad": object()})
+        assert a.config_path.read_bytes() == before
+        assert list(a.config_path.parent.iterdir()) == [a.config_path]
+
+    def test_concurrent_merges(self, tmp_path: Path) -> None:
+        """Separate workers merging distinct rules retain every update."""
+        a = AgyAdapter(str(tmp_path))
+        rules = {f"command({i})": "ask" for i in range(32)}
+        with ProcessPoolExecutor(max_workers=4) as pool:
+            list(pool.map(a.update_permissions, [{key: value} for key, value in rules.items()]))
+        assert a.get_permissions() == rules
+
     def test_config_path(self, tmp_path: Path):
         """Resolve config_path to .gemini/antigravity-cli/settings.json under workspace."""
         a = AgyAdapter(str(tmp_path))
@@ -460,6 +528,7 @@ class TestAgyAdapterUnit:
             "read_url(*)",
             "execute_url(*)",
             "mcp(*)",
+            "unsandboxed(*)",
         ]
 
     def test_allowed_values(self, tmp_path: Path):
@@ -586,6 +655,24 @@ def oc_client(oc_workspace: Path) -> TestClient:
     adapter = OpenCodeAdapter(str(oc_workspace))
     with _client(adapter) as c:
         yield c
+
+
+@pytest.mark.parametrize("adapter_type,preset", [
+    (OpenCodeAdapter, "allow_all"), (ClaudeAdapter, "allow_all"), (CodexAdapter, "full-auto"),
+    (CursorAdapter, "allow_all"), (AgyAdapter, "allow_all"),
+])
+def test_invalid_override_does_not_apply_preset(
+    tmp_path: Path, adapter_type: type[AgentConfigAdapter], preset: str,
+) -> None:
+    """PUT rejects bad overrides before writing a preset or switching approval mode."""
+    adapter = adapter_type(str(tmp_path))
+    adapter.apply_preset("deny_all")
+    before = adapter.config_path.read_bytes()
+    with _client(adapter) as client:
+        r = client.put("/v1/agent/permissions", json={"preset": preset, "permissions": {"read": "bad"}})
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "invalid_permission_value"
+    assert adapter.config_path.read_bytes() == before
 
 
 class TestOpenCodeAPI:
@@ -794,6 +881,17 @@ def codex_client(tmp_path: Path) -> TestClient:
 
 
 class TestCodexAPI:
+    def test_preset_with_override_keeps_mode(self, codex_client: TestClient, tmp_path: Path) -> None:
+        """Write the Codex approval mode and final permissions together exactly once."""
+        adapter = codex_client.app.state.agent_adapter
+        body = {"preset": "auto-edit", "permissions": {"bash": "allow"}}
+        with patch.object(adapter, "write_config", wraps=adapter.write_config) as write:
+            r = codex_client.put("/v1/agent/permissions", json=body)
+        write.assert_called_once_with({"approval_mode": "auto-edit", "permission": r.json()["permissions"]})
+        assert r.status_code == 200
+        assert r.json()["permissions"]["bash"] == "allow"
+        assert json.loads((tmp_path / "codex.json").read_text())["approval_mode"] == "auto-edit"
+
     def test_get_info(self, codex_client: TestClient):
         r = codex_client.get("/v1/agent")
         assert r.status_code == 200
@@ -860,6 +958,41 @@ def agy_client(agy_workspace: Path) -> TestClient:
 
 
 class TestAgyAPI:
+    def test_rejects_non_regular_file(self, agy_client: TestClient) -> None:
+        """Reject non-regular settings files instead of waiting for input."""
+        path = agy_client.app.state.agent_adapter.config_path
+        path.parent.mkdir(parents=True)
+        os.mkfifo(path)
+        r = agy_client.get("/v1/agent/permissions")
+        assert r.status_code == 500
+        assert r.json()["error"]["code"] == "config_read_error"
+
+    @pytest.mark.parametrize("method", ["GET", "PUT", "PATCH"])
+    def test_corrupt_config_is_server_error(self, agy_client: TestClient, method: str) -> None:
+        """Corrupt settings are a server error, not an invalid preset or override."""
+        path = agy_client.app.state.agent_adapter.config_path
+        path.parent.mkdir(parents=True)
+        path.write_text("{")
+        body = None if method == "GET" else {"permissions": {"command(*)": "deny"}}
+        r = agy_client.request(method, "/v1/agent/permissions", json=body)
+        assert r.status_code == 500
+        assert r.json()["error"]["code"] == ("config_read_error" if method == "GET" else "config_write_error")
+        assert path.read_text() == "{"
+
+    def test_preset_and_overrides_published_once(self, agy_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Never expose the preset alone before its overrides take effect."""
+        published: list[dict[str, str]] = []
+        replace = os.replace
+
+        def record_replace(*args: Any, **kwargs: Any) -> None:
+            replace(*args, **kwargs)
+            published.append(agy_client.app.state.agent_adapter.get_permissions())
+
+        monkeypatch.setattr(os, "replace", record_replace)
+        r = agy_client.put("/v1/agent/permissions", json={"preset": "allow_all", "permissions": {"command(*)": "deny"}})
+        assert r.status_code == 200
+        assert published == [r.json()["permissions"]]
+
     def test_get_info(self, agy_client: TestClient):
         """GET /v1/agent returns agy metadata, config path, and supported permissions."""
         r = agy_client.get("/v1/agent")
@@ -875,6 +1008,7 @@ class TestAgyAPI:
             "read_url(*)",
             "execute_url(*)",
             "mcp(*)",
+            "unsandboxed(*)",
         ]
         assert d["config_path"].endswith(".gemini/antigravity-cli/settings.json")
 

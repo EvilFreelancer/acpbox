@@ -73,12 +73,12 @@ class CodexAdapter(AgentConfigAdapter):
     def allowed_values(self) -> list[str]:
         return list(ALLOWED_VALUES)
 
-    def apply_preset(self, preset: str) -> dict[str, str]:
+    def apply_preset(self, preset: str, overrides: dict[str, str] | None = None) -> dict[str, str]:
         if preset in APPROVAL_MODE_MAP:
-            perms = dict(APPROVAL_MODE_MAP[preset])
+            perms = APPROVAL_MODE_MAP[preset] | (overrides or {})
             config = self.read_config()
             config["approval_mode"] = preset
             config["permission"] = perms
             self.write_config(config)
             return perms
-        return super().apply_preset(preset)
+        return super().apply_preset(preset, overrides)
