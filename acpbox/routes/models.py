@@ -1,4 +1,4 @@
-"""OpenAI /v1/models from ACP agent modes (session/new availableModes)."""
+"""OpenAI /v1/models from ACP agent modes."""
 
 import logging
 import time
@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 @router.get("", response_model=ListModelsResponse)
 async def list_models(request: Request) -> ListModelsResponse:
-    """GET /v1/models returns agent modes (e.g. plan, build) from session/new availableModes."""
+    """GET /v1/models returns agent modes (e.g. plan, build) from the worker's ACP agent."""
     runner = request.app.state.runner
     try:
         models_list = await runner.get_agent_models()

@@ -40,6 +40,8 @@ No linter or `pre-commit` is configured yet.
 
 ## Non-Negotiables
 
+- **ACP v1.** Prefer mode `configOptions` over legacy `modes`. Gate `session/options` and `session/close` on advertised capabilities. Isolate updates by session and cancel interrupted prompts.
+
 - **BDD/TDD.** New behavior and bug fixes start with a failing test that describes the observable outcome; the full suite is green before work is reported.
 - **Layered cake.** Implement bottom-up: foundation, then translation and adapters, then registry, then routes, then composition. Routes stay thin; ACP protocol details stay in `acp_stdio.py`.
 - **Contract.** OpenAI-shaped responses are a public API; errors are always `{"error": {"code", "message", ...}}`.

@@ -1,8 +1,12 @@
 """Tests for POST /v1/chat/completions (stateless) via mocked per-worker runner."""
 
 import json
+from collections.abc import AsyncGenerator
+from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 from acpbox.acp_stdio import AcpStdioError
 
@@ -751,3 +755,69 @@ def test_blockquoted_code_example_is_not_tool_call(client, monkeypatch, stream):
         message = response.json()['choices'][0]['message']
         assert message['content'] == raw
         assert 'tool_calls' not in message
+
+
+def test_chat_stream_late_error_ends_with_error_event(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After headers are sent, surface agent failures in-band instead of truncating the SSE connection."""
+    async def broken(**kwargs: Any) -> AsyncGenerator[tuple[str, str], None]:
+        yield ("text", "partial")
+        raise AcpStdioError("missing stopReason")
+
+    monkeypatch.setattr(client.app.state.runner, "run_turn_stream", broken)
+    response = client.post("/v1/chat/completions", json={
+        "model": "build", "messages": [{"role": "user", "content": "Hi"}], "stream": True,
+    })
+    chunks = _parse_sse_chat_chunks(response)
+    assert chunks[-2]["choices"][0]["delta"]["content"] == "partial"
+    assert chunks[-1]["error"]["code"] == "server_error"
+    assert response.text.endswith("data: [DONE]\n\n")
+
+
+@pytest.mark.asyncio
+async def test_chat_disconnect_closes_prefetched_runner(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed ASGI send releases the worker even if the body iterator has not advanced."""
+    closed = False
+
+    async def turn(**kwargs: Any) -> AsyncGenerator[tuple[str, str], None]:
+        nonlocal closed
+        try:
+            yield ("text", "partial")
+        finally:
+            closed = True
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": json.dumps({
+            "model": "build", "messages": [{"role": "user", "content": "Hi"}], "stream": True,
+        }).encode()}
+
+    async def send(message: dict) -> None:
+        raise OSError("client disconnected")
+
+    monkeypatch.setattr(client.app.state.runner, "run_turn_stream", turn)
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}, "method": "POST", "path": "/v1/chat/completions",
+             "query_string": b"", "headers": [(b"content-type", b"application/json")]}
+    with pytest.raises((OSError, ClientDisconnect)):
+        await client.app(scope, receive, send)
+    assert closed
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reason,expected", [("max_tokens", "length"), ("refusal", "content_filter")])
+def test_chat_finish_reason(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, stream: bool, reason: str, expected: str,
+) -> None:
+    """Both chat formats expose limits and refusals rather than a normal stop."""
+    async def turn(**kwargs: Any) -> tuple[str, str, list[dict]]:
+        return "text", reason, []
+
+    async def events(**kwargs: Any) -> AsyncGenerator[tuple[str, str], None]:
+        yield "text", "text"
+        yield "done", reason
+
+    monkeypatch.setattr(client.app.state.runner, "run_turn", turn)
+    monkeypatch.setattr(client.app.state.runner, "run_turn_stream", events)
+    response = client.post("/v1/chat/completions", json={
+        "model": "build", "messages": [{"role": "user", "content": "Hi"}], "stream": stream,
+    })
+    final = _parse_sse_chat_chunks(response)[-1] if stream else response.json()
+    assert final["choices"][0]["finish_reason"] == expected

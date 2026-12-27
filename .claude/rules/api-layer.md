@@ -41,21 +41,21 @@ Every error body has the OpenAI shape `{"error": {"code": ..., "message": ..., "
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `invalid_input` | `messages` / `input` produce no prompt blocks |
+| 400 | `invalid_input` | `messages` / `input` produce no prompt blocks, or `model` is not in an advertised mode list |
 | 403 | `config_not_writable` | Agent config file or its directory is read-only |
 | 404 | `not_found` | Unknown model, response id, or session |
 | 422 | `empty_request`, `invalid_preset`, `invalid_permission_value` | Invalid permission requests (FastAPI body validation also returns 422) |
 | 500 | `config_read_error`, `config_write_error` | Adapter I/O failures |
 | 501 | `agent_not_supported`, `server_error` | No adapter for the ACP command; endpoint not implemented |
-| 503 | `server_error` | Any `AcpStdioError`: agent not running, EOF, timeout, JSON-RPC error |
+| 503 | `server_error` | Transport `AcpStdioError` (not `AcpModeError`): agent not running, EOF, timeout, JSON-RPC error |
 
 ## Streaming (SSE)
 
 - `Content-Type: text/event-stream`; each event is `data: <json>\n\n`; the stream ends with `data: [DONE]\n\n`.
-- Every JSON object is a `chat.completion.chunk` sharing one `id`, `created`, and `model`.
-- A `{"role": "assistant"}` delta precedes the first text delta; exactly one chunk carries a non-null `finish_reason`.
+- Each successful event is a `chat.completion.chunk` sharing one `id`, `created`, and `model`.
+- A `{"role": "assistant"}` delta precedes the first text delta; exactly one chunk carries a non-null `finish_reason` on success.
 - Non-text ACP updates are forwarded as chunks with an empty `delta` and an `acp` object `{"sessionId", "update"}`.
-- The first event is pulled before `StreamingResponse` is returned, so a failure before any output becomes a regular 503 JSON error. Keep this property when refactoring.
+- The first event is pulled before `StreamingResponse` is returned, so transport failures before any output become 503 JSON errors. Later failures emit an `error` object and `[DONE]`. Always close the prefetched iterator on disconnect.
 
 ## Changing the API
 

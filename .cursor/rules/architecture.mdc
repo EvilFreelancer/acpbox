@@ -11,9 +11,9 @@ ACPBox is an OpenAI-compatible HTTP gateway (FastAPI served by uvicorn) in front
 ## Runtime Invariants
 
 - **One ACP process per uvicorn worker.** It is started in the FastAPI lifespan (`acpbox/main.py`), stored as `app.state.runner`, reused by every request of that worker, and stopped on shutdown.
-- **One ACP session per request.** `session/new` (with `cwd` = absolute `acp.workspace`, independent of the host launch directory and `mcpServers: []`) -> optional `session/set_mode` (the OpenAI `model` is the ACP mode id) -> `session/prompt`.
+- **One ACP session per turn.** `session/new` (absolute workspace `cwd`, `mcpServers: []`) -> optional `session/set_config_option` or legacy `session/set_mode` -> `session/prompt` -> `session/close` if advertised.
 - **stdio is a single stream.** All access to the process goes through `AcpRunner` methods guarded by its `asyncio.Lock`. Nothing else reads or writes the pipes.
-- **Models are agent modes** (`modes.availableModes[].id` from `session/new`), never a static list in config.
+- **Models are agent modes** from `session/options` if advertised, otherwise `session/new`. Prefer the `configOptions` mode selector over `modes.availableModes`. Never use a static list.
 - **Gateway state is in memory and per worker** (`session_store`). Anything that must be shared across workers lives on disk (agent config files) or outside the gateway.
 - **Permissions live in the agent's native config file** inside the workspace. The API does not restart the process. Reload behavior is agent-specific; `agy` needs explicit `--settings` and a restart.
 

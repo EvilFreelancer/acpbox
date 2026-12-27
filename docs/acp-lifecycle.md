@@ -15,15 +15,20 @@ ACP uses **stdio** only: the agent is launched as a subprocess and communication
 For each `POST /v1/chat/completions` or `POST /v1/responses` in that worker:
 
 1. **Lock** – The runner uses an asyncio lock so only one request at a time uses the process (stdio is single-stream).
-2. **Initialize** – If not yet done, send JSON-RPC `initialize`; wait for result.
+2. **Initialize** - At startup the worker offers `protocolVersion: 1` and includes `clientInfo` when package metadata is available. It rejects missing or incompatible versions. In v2 the prompt reply only acknowledges acceptance; this runner requires v1 completion semantics.
 3. **Session** – Send `session/new` with `cwd` set to the configured **workspace** (`acp.workspace` / **`ACPBOX_ACP_WORKSPACE`**, default `./workspace`, Docker `/workspace`) and empty `mcpServers`; receive `sessionId`.
-4. **Mode** – If the request has a `model` (mode id), send `session/set_mode` with that `modeId`.
+4. **Mode** - For a mode selector, send `session/set_config_option` with the advertised `configId` and selected `value`. Legacy agents use `session/set_mode` with `modeId`. For either list, reject unlisted values before prompting (400 `invalid_input`). The fallback agent name is not a mode and needs no setter.
 5. **Prompt** – Send `session/prompt` with `sessionId` and prompt content blocks (from OpenAI messages). Read messages from stdout until the `session/prompt` response:
-   - On `session/update` with `agent_message_chunk`: append text to the aggregated reply.
+   - Accept only updates for this `sessionId`. Append text from `agent_message_chunk` to the reply. Pass other updates, including non-text content, to the SSE or summary layer.
    - On `session/request_permission`: return `{"outcome":{"outcome":"cancelled"}}` by default. With `acp.permission_policy: allow_once`, select the offered `allow_once` option by its `optionId` only for the current session. If no such option is available, cancel.
-6. **Result** – When the `session/prompt` response is received, use aggregated text and `stopReason`. The process stays alive for the next request.
+6. **Result** - Require a `stopReason` on the prompt reply. On timeout or early stream closure, send the `session/cancel` notification and wait briefly for the final reply with permission grants disabled.
+7. **Cleanup** - If `agentCapabilities.sessionCapabilities.close` is an object, attempt `session/close` even after an error. This releases active resources without deleting history. An unknown session (`-32002`) counts as closed. Cleanup errors are logged without replacing the original result.
 
-Stderr from the agent is logged at debug level.
+A timeout bounds each write and the wait for the next matching response or active update, including callback replies. Cancellation and closing each have a separate deadline capped at two seconds. Oversized lines are discarded through the delimiter under the read deadline.
+
+Every outbound request reserves a fresh id before writing. Incoming requests have an independent id space. Unsupported methods receive `-32601`; unknown notifications get no reply. Outside an active prompt all permission requests are cancelled, even with `allow_once`.
+
+Agent stderr defaults to `inherit`; `pipe` forwards lines and `devnull` discards them.
 
 ## Agent permissions
 
@@ -31,7 +36,9 @@ The gateway manages the agent's permissions through its native config file (e.g.
 
 ## GET /v1/models
 
-Uses the worker's ACP process: `initialize` (if not yet done) and `session/new`, then reads **modes.availableModes** from the `session/new` result. The `id` of each mode (e.g. `plan`, `build` for OpenCode) is returned as an OpenAI model. If the agent does not report modes, the gateway uses the agent name from `initialize` or `"default"`. If the agent fails, the gateway returns 503.
+When `agentCapabilities.sessionCapabilities.options` is an object, the worker sends `session/options` with the workspace `cwd` and creates no session. Otherwise it uses `session/new` with the same cleanup as a turn.
+
+The first usable `select` with `category: "mode"` (or `id: "mode"` without a category) supplies the mode ids, including values inside groups. Without a usable selector, ACPBox reads `modes.availableModes[].id`, then falls back to `agentInfo.name` or `"default"`. Agent failures return 503.
 
 ## Shutdown
 

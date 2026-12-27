@@ -10,15 +10,15 @@ Many tools and SDKs expect an OpenAI-style API. ACP agents (e.g. [OpenCode](http
 
 1. **Config** – YAML and env define the agent command, env vars, and **workspace** (`ACPBOX_ACP_WORKSPACE`, default `./workspace`; Docker `/workspace`) passed as ACP `session/new` `cwd`. For proot or a container wrapper, set `ACPBOX_ACP_SPAWN_CWD=.` to start the command from the gateway directory while keeping the guest workspace path.
 2. **One ACP process per worker** – The app runs under **uvicorn**. In lifespan each worker starts **one** ACP agent subprocess and keeps it for the worker's lifetime. With 8 workers you get 8 ACP binary instances. ACP uses **stdio** only (JSON-RPC, newline-delimited).
-3. **Reuse per request** – Each request in that worker uses the same process: `session/new` -> optional `session/set_mode` -> `session/prompt`, then the response is returned. The process is not terminated after each request.
+3. **ACP v1** - Each worker negotiates version 1 once. Each chat or Responses request opens a fresh session, selects the mode, prompts the agent and closes the session if supported. Interrupting a prompt triggers `session/cancel`.
 4. **Translation** – OpenAI requests are converted to ACP JSON-RPC; ACP content (e.g. `session/update` agent_message_chunk) is converted back to OpenAI chat/responses format.
-   - `GET /v1/models` – Uses the worker's ACP process: `initialize` (once) and `session/new`, returns **modes** (`modes.availableModes[].id`, e.g. OpenCode's `plan`, `build`) as the list of models.
-   - `POST /v1/chat/completions` – Uses the worker's ACP process; `model` selects the ACP mode. Reply as chat completion, or **Server-Sent Events** when `"stream": true` (OpenAI-style `chat.completion.chunk` lines and `data: [DONE]`). Supports OpenAI client-side `tools` / `tool_choice` / `tool_calls` and `role: "tool"` turns in both JSON and SSE modes. With `stream: false`, optional **`acp`** is `{ "steps": [ reasoning + command summaries ] }` (no raw chunks). With `stream: true`, each chunk may still carry raw **`acp`** from the wire (see `docs/api-mapping.md`).
+   - `GET /v1/models` - Lists agent modes (e.g. `plan`, `build`) via `session/options` when supported, otherwise via `session/new`. ACPBox prefers `configOptions` and still supports legacy `modes`. When the agent lists modes, chat and Responses requests must use one of them or receive HTTP 400.
+   - `POST /v1/chat/completions` – Uses the worker's ACP process; `model` selects the ACP mode. Token and turn limits return `finish_reason: "length"`; refusals return `"content_filter"`. Reply as chat completion, or **Server-Sent Events** when `"stream": true` (OpenAI-style `chat.completion.chunk` lines and `data: [DONE]`). Supports OpenAI client-side `tools` / `tool_choice` / `tool_calls` and `role: "tool"` turns in both JSON and SSE modes. With `stream: false`, optional **`acp`** is `{ "steps": [ reasoning + command summaries ] }` (no raw chunks). With `stream: true`, each chunk may still carry raw **`acp`** from the wire (see `docs/api-mapping.md`).
    - `POST /v1/responses` – No client-side tool bridge; optional `chat_id` for client-side continuity (non-streaming only); **`acp.steps`** when present, like chat.
    - `GET /v1/agent` – Returns info about the current agent (type, config path, known permissions, writable status).
    - `GET/PUT/PATCH /v1/agent/permissions` – Read and manage agent permissions at runtime. The API updates files on disk. Reload behavior depends on the agent. See [docs/api-mapping.md](docs/api-mapping.md).
 
-See [docs/spec.md](docs/spec.md) and [docs/agent-client-protocol/docs/protocol/transports.mdx](docs/agent-client-protocol/docs/protocol/transports.mdx) for details.
+See the [gateway specification](docs/spec.md), [session lifecycle](docs/acp-lifecycle.md) and [ACP v1 transports](https://agentclientprotocol.com/protocol/v1/transports).
 
 ```mermaid
 sequenceDiagram
@@ -27,14 +27,18 @@ sequenceDiagram
     participant AgentProcess
 
     Note over Gateway,AgentProcess: One ACP process per uvicorn worker (started in lifespan)
+    Gateway->>AgentProcess: initialize (ACP v1)
     Client->>Gateway: GET /v1/models
-    Gateway->>AgentProcess: initialize, session/new (reuse process)
+    Gateway->>AgentProcess: session/options or session/new
     AgentProcess-->>Gateway: modes (e.g. plan, build)
     Gateway-->>Client: list of models
 
     Client->>Gateway: POST /v1/chat/completions
-    Gateway->>AgentProcess: session/new, session/prompt (same process)
+    Gateway->>AgentProcess: session/new, optional mode selection, session/prompt
     AgentProcess-->>Gateway: session/update, session/prompt result
+    opt sessionCapabilities.close
+        Gateway->>AgentProcess: session/close
+    end
     Gateway-->>Client: chat completion
 ```
 
