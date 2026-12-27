@@ -145,6 +145,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         command=config.acp.command,
         env=config.acp.env,
         workspace=config.acp.workspace,
+        spawn_cwd=config.acp.spawn_cwd,
+        permission_policy=config.acp.permission_policy,
         stderr_mode=config.acp.stderr,
         stderr_pipe_split=config.acp.stderr_pipe_split,
         message_hook=request_logger.log_acp_message if request_logger else None,

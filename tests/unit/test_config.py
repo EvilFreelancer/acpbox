@@ -98,3 +98,25 @@ def test_config_request_log_file_whitespace_yaml_normalized_to_none(
     cfg_file.write_text("gateway:\n  request_log_file: '   '\n")
     config = Config.load(cfg_file)
     assert config.gateway.request_log_file is None
+
+
+def test_process_options_from_yaml_and_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The host launch path and unattended permissions are independent of session cwd."""
+    for key in ("SPAWN_CWD", "PERMISSION_POLICY", "WORKSPACE"):
+        for prefix in ("ACPBOX_ACP_", "ACP_"):
+            monkeypatch.delenv(prefix + key, raising=False)
+    config = tmp_path / "config.yaml"
+    defaults = Config.load(config).acp
+    assert defaults.spawn_cwd is None
+    assert defaults.permission_policy == "cancel"
+    config.write_text("acp:\n  workspace: /guest\n  spawn_cwd: /host\n  permission_policy: allow_once\n")
+    monkeypatch.setenv("ACPBOX_ACP_SPAWN_CWD", "")
+    assert Config.load(config).acp.spawn_cwd == "/host"
+    assert Config.load(config).acp.permission_policy == "allow_once"
+    monkeypatch.setenv("ACPBOX_ACP_SPAWN_CWD", ".")
+    monkeypatch.setenv("ACPBOX_ACP_PERMISSION_POLICY", "cancel")
+    settings = Config.load(config).acp
+    assert (settings.workspace, settings.spawn_cwd, settings.permission_policy) == ("/guest", ".", "cancel")
+    monkeypatch.setenv("ACPBOX_ACP_PERMISSION_POLICY", "allow_always")
+    with pytest.raises(ValueError):
+        Config.load(config)

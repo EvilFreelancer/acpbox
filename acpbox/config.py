@@ -49,6 +49,14 @@ class AcpConfig(BaseModel):
         default="./workspace",
         description="Directory passed as cwd to ACP session/new (resolved to absolute). Env: ACPBOX_ACP_WORKSPACE.",
     )
+    spawn_cwd: str | None = Field(
+        default=None,
+        description="Host directory to launch the agent in. Defaults to workspace. Env: ACPBOX_ACP_SPAWN_CWD.",
+    )
+    permission_policy: Literal["cancel", "allow_once"] = Field(
+        default="cancel",
+        description="How to answer ACP confirmation requests. Env: ACPBOX_ACP_PERMISSION_POLICY.",
+    )
     stderr: AcpStderrMode = Field(
         default="inherit",
         description=(
@@ -143,6 +151,11 @@ class Config(BaseModel):
         acp_workspace_raw = _env_get("ACPBOX_ACP_WORKSPACE", "ACP_WORKSPACE")
         if acp_workspace_raw is not None:
             acp_data["workspace"] = acp_workspace_raw
+
+        for field in ("spawn_cwd", "permission_policy"):
+            value = _env_get(f"ACPBOX_ACP_{field.upper()}", f"ACP_{field.upper()}")
+            if value and value.strip():
+                acp_data[field] = value.strip()
 
         acp_stderr_raw = _env_get("ACPBOX_ACP_STDERR", "ACP_STDERR")
         if acp_stderr_raw is not None and str(acp_stderr_raw).strip():

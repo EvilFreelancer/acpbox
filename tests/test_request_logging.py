@@ -63,7 +63,7 @@ for line in sys.stdin:
             "params": {
                 "sessionId": "sess-1",
                 "toolCall": {"toolCallId": "tc-1"},
-                "options": [{"optionId": "allow_once", "kind": "allow_once"}],
+                "options": [{"optionId": "approve", "kind": "allow_once", "name": "Allow once"}],
             },
         })
         # Wait for gateway permission reply before completing tool call
@@ -117,6 +117,7 @@ def _configure_env(
     monkeypatch.delenv("ACPBOX_CONFIG_PATH", raising=False)
     monkeypatch.delenv("CONFIG_PATH", raising=False)
     monkeypatch.delenv("GATEWAY_REQUEST_LOG_FILE", raising=False)
+    monkeypatch.setenv("ACPBOX_ACP_PERMISSION_POLICY", "cancel")
     monkeypatch.setenv("ACPBOX_ACP_COMMAND", json.dumps([sys.executable, str(script)]))
     monkeypatch.setenv("ACPBOX_ACP_WORKSPACE", str(workspace))
     if log_file is not None:
@@ -181,7 +182,7 @@ def test_chat_completion_non_stream_logs_http_and_acp_traffic(
     assert any(
         r["event"] == "acp_send"
         and r["message"].get("id") == 99
-        and r["message"].get("result") == {"outcome": "allow_once"}
+        and r["message"].get("result") == {"outcome": {"outcome": "cancelled"}}
         for r in req_events
     )
 
