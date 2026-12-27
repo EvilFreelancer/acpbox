@@ -4,12 +4,14 @@ import json
 import time
 import uuid
 from collections.abc import Sequence
+from contextlib import aclosing
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
-from acpbox.acp_stdio import AcpStdioError
+from acpbox.acp_stdio import AcpModeError, AcpStdioError
 from acpbox.errors import openai_error_body
 from acpbox.mapping import (
     StreamingToolCallParser,
@@ -84,6 +86,8 @@ async def create_chat_completion(
             prompt_blocks=prompt_blocks,
             mode_id=body.model or None,
         )
+    except AcpModeError as e:
+        raise HTTPException(status_code=400, detail=openai_error_body(str(e), "invalid_input")) from e
     except AcpStdioError as e:
         raise HTTPException(
             status_code=503,
@@ -121,6 +125,8 @@ async def _chat_completion_stream(
         first_evt = await aiter.__anext__()
     except StopAsyncIteration:
         first_evt = None
+    except AcpModeError as e:
+        raise HTTPException(status_code=400, detail=openai_error_body(str(e), "invalid_input")) from e
     except AcpStdioError as e:
         raise HTTPException(
             status_code=503,
@@ -270,12 +276,22 @@ async def _chat_completion_stream(
                 return
             try:
                 pending = await aiter.__anext__()
+            except AcpStdioError as e:
+                yield _sse_data({"error": openai_error_body(str(e), "server_error")})
+                yield "data: [DONE]\n\n"
+                return
             except StopAsyncIteration:
                 for chunk_str in finish_stream("end_turn"):
                     yield chunk_str
                 return
 
-    return StreamingResponse(
+    class TurnResponse(StreamingResponse):
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            # The prefetched turn already owns the worker, even if sending headers fails.
+            async with aclosing(agen):
+                await super().__call__(scope, receive, send)
+
+    return TurnResponse(
         sse_body(),
         media_type="text/event-stream",
         headers={

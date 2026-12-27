@@ -14,6 +14,7 @@ from acpbox.mapping import (
     acp_aggregated_text_to_response_body,
     acp_run_output_to_chat_completion,
     acp_run_output_to_response_body,
+    acp_stop_reason_to_openai_finish,
     extract_tool_calls_from_text,
     has_active_tools,
     new_chat_id,
@@ -923,6 +924,48 @@ class TestAcpAggregatedTextToChatCompletionToolCalls:
         assert resp_only.choices[0].finish_reason == "stop"
         assert resp_only.choices[0].message.tool_calls is None
         assert resp_only.choices[0].message.content is None
+
+class TestAcpStopReasonMapping:
+    def test_acp_stop_reason_to_openai_finish(self):
+        """ACP stopReason values map to OpenAI finish_reason per contract."""
+        assert acp_stop_reason_to_openai_finish("end_turn") == "stop"
+        assert acp_stop_reason_to_openai_finish("max_tokens") == "length"
+        assert acp_stop_reason_to_openai_finish("max_turn_requests") == "length"
+        assert acp_stop_reason_to_openai_finish("refusal") == "content_filter"
+        assert acp_stop_reason_to_openai_finish("cancelled") == "stop"
+        assert acp_stop_reason_to_openai_finish("unknown_future_reason") == "stop"
+
+    def test_finish_reason_in_completion_choices(self):
+        """choices[0].finish_reason reflects the mapped ACP stopReason."""
+        cases = [
+            ("end_turn", "stop"),
+            ("max_tokens", "length"),
+            ("max_turn_requests", "length"),
+            ("refusal", "content_filter"),
+            ("cancelled", "stop"),
+            ("unknown_future_reason", "stop"),
+        ]
+        for stop_reason, expected in cases:
+            resp = acp_aggregated_text_to_chat_completion("Hi", "m", finish_reason=stop_reason)
+            assert resp.choices[0].finish_reason == expected, stop_reason
+
+    def test_tool_calls_take_precedence_over_stop_reason(self):
+        """Extracted tool calls keep finish_reason='tool_calls' regardless of stopReason."""
+        raw = (
+            f'{TOOL_CALL_OPEN_TAG}'
+            '{"name": "list_documents", "arguments": {}}'
+            f'{TOOL_CALL_CLOSE_TAG}'
+        )
+        for stop_reason in ("end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"):
+            resp = acp_aggregated_text_to_chat_completion(
+                raw,
+                "m",
+                finish_reason=stop_reason,
+                allowed_tool_names={"list_documents"},
+            )
+            assert resp.choices[0].finish_reason == "tool_calls", stop_reason
+            assert resp.choices[0].message.tool_calls is not None
+
 
 class TestToolBridgeSafety:
     def test_code_examples_are_not_executed_but_prose_calls_are(self):

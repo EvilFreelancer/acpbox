@@ -561,8 +561,10 @@ def acp_stop_reason_to_openai_finish(
     stop_reason: str,
 ) -> Literal["stop", "length", "content_filter", "tool_calls"]:
     """Map ACP session/prompt stopReason to OpenAI chat finish_reason (chunk field)."""
-    if stop_reason in ("end_turn",):
-        return "stop"
+    if stop_reason in ("max_tokens", "max_turn_requests"):
+        return "length"
+    if stop_reason == "refusal":
+        return "content_filter"
     return "stop"
 
 

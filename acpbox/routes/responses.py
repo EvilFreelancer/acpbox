@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, HTTPException, Request
 
-from acpbox.acp_stdio import AcpStdioError
+from acpbox.acp_stdio import AcpModeError, AcpStdioError
 from acpbox.errors import openai_error_body
 from acpbox.mapping import (
     acp_aggregated_text_to_response_body,
@@ -49,6 +49,8 @@ async def create_response(body: CreateResponseRequest, request: Request) -> Crea
             prompt_blocks=prompt_blocks,
             mode_id=body.model or None,
         )
+    except AcpModeError as e:
+        raise HTTPException(status_code=400, detail=openai_error_body(str(e), "invalid_input")) from e
     except AcpStdioError as e:
         raise HTTPException(
             status_code=503,

@@ -1,5 +1,6 @@
 # Example acpbox config. Copy to config.yaml and adjust.
 # Every option can be overridden via environment variables (see .env.example).
+# The agent must negotiate ACP v1. Mode discovery and session cleanup are automatic.
 # ACP uses stdio (one agent process per worker); no HTTP to the agent.
 
 acp:
