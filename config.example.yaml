@@ -1,6 +1,6 @@
 # Example acpbox config. Copy to config.yaml and adjust.
 # Every option can be overridden via environment variables (see .env.example).
-# ACP uses stdio (one agent process per request); no HTTP to the agent.
+# ACP uses stdio (one agent process per worker); no HTTP to the agent.
 
 acp:
   command:
@@ -8,9 +8,14 @@ acp:
     - acp
   env: {}
   workspace: "./workspace"
+  # For proot/container wrappers, use an existing host directory to launch the command.
+  # spawn_cwd: "."
+  permission_policy: cancel  # Opt in to allow_once only for trusted workloads.
 
 gateway:
   host: "0.0.0.0"
   port: 8080
   workers: 1
   threads: 1
+  # Sensitive diagnostic data. Use a private path outside the workspace; see docs/config.md.
+  # request_log_file: "./logs/acpbox-traffic.jsonl"

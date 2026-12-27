@@ -123,22 +123,16 @@ async def set_permissions(body: SetPermissionsRequest, request: Request) -> Perm
             detail={"code": "empty_request", "message": "Provide preset and/or permissions."},
         )
 
+    if body.permissions:
+        _validate_values(adapter, body.permissions)
+
     try:
-        if body.preset:
-            adapter.apply_preset(body.preset)
-
-        if body.permissions:
-            _validate_values(adapter, body.permissions)
-            if body.preset:
-                adapter.update_permissions(body.permissions)
-            else:
-                adapter.set_permissions(body.permissions)
-
-        perms = adapter.get_permissions()
+        if body.preset is not None:
+            perms = adapter.apply_preset(body.preset, body.permissions)
+        else:
+            perms = adapter.set_permissions(body.permissions) if body.permissions else adapter.get_permissions()
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"code": "invalid_preset", "message": str(exc)}) from exc
-    except HTTPException:
-        raise
     except Exception as exc:
         logger.error("Failed to set agent permissions: %s", exc)
         raise HTTPException(status_code=500, detail={"code": "config_write_error", "message": str(exc)}) from exc

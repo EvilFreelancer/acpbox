@@ -4,9 +4,11 @@ import json
 import logging
 import os
 import stat
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncGenerator
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request
@@ -14,6 +16,8 @@ from fastapi.responses import JSONResponse
 from starlette.testclient import TestClient
 
 from acpbox.agents import create_adapter, detect_agent_type
+from acpbox.agents.agy import AgyAdapter
+from acpbox.agents.base import AgentConfigAdapter
 from acpbox.agents.claude import ClaudeAdapter
 from acpbox.agents.codex import CodexAdapter
 from acpbox.agents.cursor import CursorAdapter
@@ -70,6 +74,14 @@ class TestDetectAgentType:
     def test_cursor(self):
         assert detect_agent_type(["agent", "acp"]) == "cursor"
 
+    def test_agy(self):
+        """Detect Antigravity CLI from the bare 'agy' command name."""
+        assert detect_agent_type(["agy", "acp"]) == "agy"
+
+    def test_agy_full_path(self):
+        """Detect Antigravity CLI when 'agy' is invoked via an absolute path."""
+        assert detect_agent_type(["/usr/local/bin/agy", "acp"]) == "agy"
+
     def test_full_path(self):
         assert detect_agent_type(["/usr/local/bin/opencode", "acp"]) == "opencode"
 
@@ -97,6 +109,18 @@ class TestCreateAdapter:
     def test_cursor(self):
         a = create_adapter(["agent", "acp"], "/tmp/ws")
         assert isinstance(a, CursorAdapter)
+
+    def test_agy(self):
+        """Create AgyAdapter for the 'agy acp' command."""
+        a = create_adapter(["agy", "acp"], "/tmp/ws")
+        assert isinstance(a, AgyAdapter)
+        assert a.agent_type == "agy"
+
+    def test_agy_full_path(self):
+        """Create AgyAdapter when 'agy' is specified with a full binary path."""
+        a = create_adapter(["/usr/local/bin/agy", "acp"], "/tmp/ws")
+        assert isinstance(a, AgyAdapter)
+        assert a.agent_type == "agy"
 
     def test_full_path_binary(self):
         a = create_adapter(["/home/user/.local/bin/opencode", "acp"], "/tmp/ws")
@@ -314,6 +338,264 @@ class TestCursorAdapterUnit:
 
 
 # ===================================================================
+# Antigravity CLI (agy) adapter - unit
+# ===================================================================
+
+class TestAgyAdapterUnit:
+    @pytest.mark.parametrize("value", ["allow", "ask", "deny"])
+    def test_preset_covers_unsandboxed_commands(self, tmp_path: Path, value: str) -> None:
+        """Standard presets cover unsandboxed commands as a separate CLI action."""
+        a = AgyAdapter(str(tmp_path))
+        a.apply_preset(f"{value}_all")
+        assert a.get_permissions()["unsandboxed(*)"] == value
+
+    @pytest.mark.parametrize("component", [".gemini", "antigravity-cli", "settings.json"])
+    def test_refuses_symlink_components(self, tmp_path: Path, component: str) -> None:
+        """Neither read nor write settings through symlinks inside the workspace."""
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        a = AgyAdapter(str(workspace))
+        other = AgyAdapter(str(tmp_path / "other"))
+        other.config_path.parent.mkdir(parents=True)
+        other.config_path.write_text('{}')
+        link = next(p for p in (a.config_path, *a.config_path.parents) if p.name == component)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(other.workspace / link.relative_to(workspace))
+        with pytest.raises(OSError):
+            a.get_permissions()
+        with pytest.raises(OSError):
+            a.set_permissions({"command(*)": "allow"})
+        assert not a.is_writable
+        assert other.config_path.read_text() == '{}'
+
+    @pytest.mark.parametrize("raw", ['{', '[]', '{"permissions":[]}', '{"permissions":{"allow":"abc"}}',
+                                     '{"permissions":{"deny":[42]}}'])
+    def test_malformed_config_not_overwritten(self, tmp_path: Path, raw: str) -> None:
+        """Reject corrupt settings on reads and writes without replacing them."""
+        a = AgyAdapter(str(tmp_path))
+        a.config_path.parent.mkdir(parents=True)
+        a.config_path.write_text(raw)
+        with pytest.raises(OSError):
+            a.get_permissions()
+        with pytest.raises(OSError):
+            a.set_permissions({})
+        assert a.config_path.read_text() == raw
+
+    def test_preserves_unknown_permission_keys(self, tmp_path: Path) -> None:
+        """Keep native permission options outside the three managed lists."""
+        a = AgyAdapter(str(tmp_path))
+        a.write_config({"permissions": {"extra": {"enabled": True}}})
+        a.set_permissions({"command(*)": "allow"})
+        a.update_permissions({"command(*)": "deny"})
+        assert a.read_config()["permissions"]["extra"] == {"enabled": True}
+
+    def test_failed_write_preserves_settings(self, tmp_path: Path) -> None:
+        """A serialization failure leaves the old file intact and no temporary files."""
+        a = AgyAdapter(str(tmp_path))
+        a.write_config({"model": "original"})
+        before = a.config_path.read_bytes()
+        with pytest.raises(TypeError):
+            a.write_config({"bad": object()})
+        assert a.config_path.read_bytes() == before
+        assert list(a.config_path.parent.iterdir()) == [a.config_path]
+
+    def test_concurrent_merges(self, tmp_path: Path) -> None:
+        """Separate workers merging distinct rules retain every update."""
+        a = AgyAdapter(str(tmp_path))
+        rules = {f"command({i})": "ask" for i in range(32)}
+        with ProcessPoolExecutor(max_workers=4) as pool:
+            list(pool.map(a.update_permissions, [{key: value} for key, value in rules.items()]))
+        assert a.get_permissions() == rules
+
+    def test_config_path(self, tmp_path: Path):
+        """Resolve config_path to .gemini/antigravity-cli/settings.json under workspace."""
+        a = AgyAdapter(str(tmp_path))
+        assert a.config_path == tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
+
+    def test_read_missing_config(self, tmp_path: Path):
+        """Return empty config and permissions dicts when settings.json does not exist."""
+        a = AgyAdapter(str(tmp_path))
+        assert a.read_config() == {}
+        assert a.get_permissions() == {}
+
+    def test_set_creates_sorted_allow_ask_deny_lists(self, tmp_path: Path):
+        """Write permissions into sorted native allow, ask, and deny lists."""
+        a = AgyAdapter(str(tmp_path))
+        a.set_permissions({
+            "read_file(*)": "allow",
+            "command(git)": "allow",
+            "command(*)": "ask",
+            "write_file(*)": "ask",
+            "command(rm -rf)": "deny",
+            "execute_url(*)": "deny",
+        })
+        cfg = json.loads(a.config_path.read_text())
+        assert cfg["permissions"] == {
+            "allow": ["command(git)", "read_file(*)"],
+            "ask": ["command(*)", "write_file(*)"],
+            "deny": ["command(rm -rf)", "execute_url(*)"],
+        }
+
+    def test_roundtrip(self, tmp_path: Path):
+        """Round-trip flat allow/ask/deny permissions cleanly through disk."""
+        a = AgyAdapter(str(tmp_path))
+        original = {
+            "read_file(*)": "allow",
+            "command(*)": "ask",
+            "command(rm -rf)": "deny",
+        }
+        a.set_permissions(original)
+        assert a.get_permissions() == original
+
+    def test_precedence_deny_over_ask_over_allow(self, tmp_path: Path):
+        """Apply native deny > ask > allow precedence when a rule appears in multiple lists."""
+        a = AgyAdapter(str(tmp_path))
+        a.write_config({
+            "permissions": {
+                "allow": ["read_file(*)", "command(*)", "write_file(*)"],
+                "ask": ["command(*)", "write_file(*)"],
+                "deny": ["write_file(*)"],
+            },
+        })
+        assert a.get_permissions() == {
+            "read_file(*)": "allow",
+            "command(*)": "ask",
+            "write_file(*)": "deny",
+        }
+
+    def test_pattern_keys_preserved(self, tmp_path: Path):
+        """Preserve scoped action(target) permission patterns verbatim."""
+        a = AgyAdapter(str(tmp_path))
+        patterns = {
+            "command(git *)": "allow",
+            "write_file(src/)": "ask",
+            "read_file(.env)": "deny",
+            "mcp(linter/*)": "allow",
+        }
+        a.set_permissions(patterns)
+        assert a.get_permissions() == patterns
+        cfg = json.loads(a.config_path.read_text())
+        assert cfg["permissions"] == {
+            "allow": ["command(git *)", "mcp(linter/*)"],
+            "ask": ["write_file(src/)"],
+            "deny": ["read_file(.env)"],
+        }
+
+    def test_update_merges_and_moves_between_lists(self, tmp_path: Path):
+        """Merge partial permission updates and move updated rules between native lists."""
+        a = AgyAdapter(str(tmp_path))
+        a.set_permissions({"read_file(*)": "allow", "command(*)": "allow"})
+        result = a.update_permissions({"command(*)": "ask", "write_file(*)": "deny"})
+        assert result == {
+            "read_file(*)": "allow",
+            "command(*)": "ask",
+            "write_file(*)": "deny",
+        }
+        cfg = json.loads(a.config_path.read_text())
+        assert cfg["permissions"] == {
+            "allow": ["read_file(*)"],
+            "ask": ["command(*)"],
+            "deny": ["write_file(*)"],
+        }
+        result2 = a.update_permissions({"read_file(*)": "deny"})
+        assert result2["read_file(*)"] == "deny"
+        cfg2 = json.loads(a.config_path.read_text())
+        assert cfg2["permissions"]["allow"] == []
+        assert "read_file(*)" in cfg2["permissions"]["deny"]
+
+    def test_preserves_non_permission_keys(self, tmp_path: Path):
+        """Preserve unrelated keys in settings.json when writing permissions."""
+        cfg_dir = tmp_path / ".gemini" / "antigravity-cli"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "settings.json").write_text(json.dumps({
+            "model": "gemini-2.5-pro",
+            "agentMode": "code",
+        }))
+        a = AgyAdapter(str(tmp_path))
+        a.set_permissions({"read_file(*)": "allow"})
+        cfg = json.loads(a.config_path.read_text())
+        assert cfg["model"] == "gemini-2.5-pro"
+        assert cfg["agentMode"] == "code"
+        assert cfg["permissions"]["allow"] == ["read_file(*)"]
+
+    def test_known_permissions(self, tmp_path: Path):
+        """Return the documented list of known Antigravity CLI wildcard permissions."""
+        a = AgyAdapter(str(tmp_path))
+        assert a.known_permissions() == [
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "mcp(*)",
+            "unsandboxed(*)",
+        ]
+
+    def test_allowed_values(self, tmp_path: Path):
+        """Allow allow, deny, and ask permission values for Antigravity CLI."""
+        a = AgyAdapter(str(tmp_path))
+        assert a.allowed_values() == ["allow", "deny", "ask"]
+
+    def test_apply_preset_allow_all(self, tmp_path: Path):
+        """Apply allow_all preset by setting all known permissions to allow."""
+        a = AgyAdapter(str(tmp_path))
+        result = a.apply_preset("allow_all")
+        assert all(v == "allow" for v in result.values())
+        assert set(result.keys()) == set(a.known_permissions())
+
+    def test_apply_preset_deny_all(self, tmp_path: Path):
+        """Apply deny_all preset by setting all known permissions to deny."""
+        a = AgyAdapter(str(tmp_path))
+        result = a.apply_preset("deny_all")
+        assert all(v == "deny" for v in result.values())
+        assert set(result.keys()) == set(a.known_permissions())
+
+    def test_apply_preset_ask_all(self, tmp_path: Path):
+        """Apply ask_all preset by setting all known permissions to ask."""
+        a = AgyAdapter(str(tmp_path))
+        result = a.apply_preset("ask_all")
+        assert all(v == "ask" for v in result.values())
+        assert set(result.keys()) == set(a.known_permissions())
+
+    def test_apply_preset_unknown_raises(self, tmp_path: Path):
+        """Raise ValueError when an unknown preset name is requested."""
+        a = AgyAdapter(str(tmp_path))
+        with pytest.raises(ValueError, match="Unknown preset"):
+            a.apply_preset("nope")
+
+    def test_set_replaces_previous_permissions(self, tmp_path: Path):
+        """Replace all existing permissions when set_permissions is called."""
+        a = AgyAdapter(str(tmp_path))
+        a.set_permissions({"read_file(*)": "allow", "command(*)": "ask"})
+        result = a.set_permissions({"command(rm -rf)": "deny"})
+        assert result == {"command(rm -rf)": "deny"}
+        assert a.get_permissions() == {"command(rm -rf)": "deny"}
+
+    def test_update_preserves_non_permission_keys(self, tmp_path: Path):
+        """Preserve unrelated keys in settings.json during update_permissions."""
+        a = AgyAdapter(str(tmp_path))
+        a.write_config({"model": "gemini-2.5-pro", "permissions": {"allow": ["read_file(*)"]}})
+        a.update_permissions({"command(*)": "ask"})
+        cfg = json.loads(a.config_path.read_text())
+        assert cfg["model"] == "gemini-2.5-pro"
+        assert cfg["permissions"] == {"allow": ["read_file(*)"], "ask": ["command(*)"], "deny": []}
+
+    def test_null_permissions_and_lists_handled_safely(self, tmp_path: Path):
+        """Handle null permissions object or null rule lists without raising."""
+        a = AgyAdapter(str(tmp_path))
+        a.write_config({"permissions": None})
+        assert a.get_permissions() == {}
+        a.write_config({"permissions": {"allow": None, "ask": ["command(*)"], "deny": None}})
+        assert a.get_permissions() == {"command(*)": "ask"}
+
+    def test_invalid_value_raises_value_error(self, tmp_path: Path):
+        """Reject unsupported permission values with ValueError."""
+        a = AgyAdapter(str(tmp_path))
+        with pytest.raises(ValueError, match="Invalid permission value"):
+            a.set_permissions({"command(*)": "yolo"})
+
+
+# ===================================================================
 # is_writable
 # ===================================================================
 
@@ -352,6 +634,12 @@ class TestWritability:
         # .claude/ dir doesn't exist yet but tmp_path is writable
         assert a.is_writable is True
 
+    def test_writable_two_level_nonexistent_parent_agy(self, tmp_path: Path):
+        """Report writable=True when nested .gemini/antigravity-cli dirs do not yet exist in a writable workspace."""
+        a = AgyAdapter(str(tmp_path))
+        # .gemini/antigravity-cli/ dirs do not exist yet but tmp_path is writable
+        assert a.is_writable is True
+
 
 # ===================================================================
 # API - OpenCode endpoints
@@ -367,6 +655,24 @@ def oc_client(oc_workspace: Path) -> TestClient:
     adapter = OpenCodeAdapter(str(oc_workspace))
     with _client(adapter) as c:
         yield c
+
+
+@pytest.mark.parametrize("adapter_type,preset", [
+    (OpenCodeAdapter, "allow_all"), (ClaudeAdapter, "allow_all"), (CodexAdapter, "full-auto"),
+    (CursorAdapter, "allow_all"), (AgyAdapter, "allow_all"),
+])
+def test_invalid_override_does_not_apply_preset(
+    tmp_path: Path, adapter_type: type[AgentConfigAdapter], preset: str,
+) -> None:
+    """PUT rejects bad overrides before writing a preset or switching approval mode."""
+    adapter = adapter_type(str(tmp_path))
+    adapter.apply_preset("deny_all")
+    before = adapter.config_path.read_bytes()
+    with _client(adapter) as client:
+        r = client.put("/v1/agent/permissions", json={"preset": preset, "permissions": {"read": "bad"}})
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "invalid_permission_value"
+    assert adapter.config_path.read_bytes() == before
 
 
 class TestOpenCodeAPI:
@@ -575,6 +881,17 @@ def codex_client(tmp_path: Path) -> TestClient:
 
 
 class TestCodexAPI:
+    def test_preset_with_override_keeps_mode(self, codex_client: TestClient, tmp_path: Path) -> None:
+        """Write the Codex approval mode and final permissions together exactly once."""
+        adapter = codex_client.app.state.agent_adapter
+        body = {"preset": "auto-edit", "permissions": {"bash": "allow"}}
+        with patch.object(adapter, "write_config", wraps=adapter.write_config) as write:
+            r = codex_client.put("/v1/agent/permissions", json=body)
+        write.assert_called_once_with({"approval_mode": "auto-edit", "permission": r.json()["permissions"]})
+        assert r.status_code == 200
+        assert r.json()["permissions"]["bash"] == "allow"
+        assert json.loads((tmp_path / "codex.json").read_text())["approval_mode"] == "auto-edit"
+
     def test_get_info(self, codex_client: TestClient):
         r = codex_client.get("/v1/agent")
         assert r.status_code == 200
@@ -622,6 +939,136 @@ class TestCursorAPI:
         })
         r = cursor_client.get("/v1/agent/permissions")
         assert r.json()["permissions"] == {"read": "allow", "bash": "deny"}
+
+
+# ===================================================================
+# API - Antigravity CLI (agy) endpoints
+# ===================================================================
+
+@pytest.fixture
+def agy_workspace(tmp_path: Path) -> Path:
+    return tmp_path
+
+
+@pytest.fixture
+def agy_client(agy_workspace: Path) -> TestClient:
+    adapter = AgyAdapter(str(agy_workspace))
+    with _client(adapter) as c:
+        yield c
+
+
+class TestAgyAPI:
+    def test_rejects_non_regular_file(self, agy_client: TestClient) -> None:
+        """Reject non-regular settings files instead of waiting for input."""
+        path = agy_client.app.state.agent_adapter.config_path
+        path.parent.mkdir(parents=True)
+        os.mkfifo(path)
+        r = agy_client.get("/v1/agent/permissions")
+        assert r.status_code == 500
+        assert r.json()["error"]["code"] == "config_read_error"
+
+    @pytest.mark.parametrize("method", ["GET", "PUT", "PATCH"])
+    def test_corrupt_config_is_server_error(self, agy_client: TestClient, method: str) -> None:
+        """Corrupt settings are a server error, not an invalid preset or override."""
+        path = agy_client.app.state.agent_adapter.config_path
+        path.parent.mkdir(parents=True)
+        path.write_text("{")
+        body = None if method == "GET" else {"permissions": {"command(*)": "deny"}}
+        r = agy_client.request(method, "/v1/agent/permissions", json=body)
+        assert r.status_code == 500
+        assert r.json()["error"]["code"] == ("config_read_error" if method == "GET" else "config_write_error")
+        assert path.read_text() == "{"
+
+    def test_preset_and_overrides_published_once(self, agy_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Never expose the preset alone before its overrides take effect."""
+        published: list[dict[str, str]] = []
+        replace = os.replace
+
+        def record_replace(*args: Any, **kwargs: Any) -> None:
+            replace(*args, **kwargs)
+            published.append(agy_client.app.state.agent_adapter.get_permissions())
+
+        monkeypatch.setattr(os, "replace", record_replace)
+        r = agy_client.put("/v1/agent/permissions", json={"preset": "allow_all", "permissions": {"command(*)": "deny"}})
+        assert r.status_code == 200
+        assert published == [r.json()["permissions"]]
+
+    def test_get_info(self, agy_client: TestClient):
+        """GET /v1/agent returns agy metadata, config path, and supported permissions."""
+        r = agy_client.get("/v1/agent")
+        assert r.status_code == 200
+        d = r.json()
+        assert d["agent_type"] == "agy"
+        assert d["writable"] is True
+        assert d["allowed_values"] == ["allow", "deny", "ask"]
+        assert d["known_permissions"] == [
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "mcp(*)",
+            "unsandboxed(*)",
+        ]
+        assert d["config_path"].endswith(".gemini/antigravity-cli/settings.json")
+
+    def test_put_explicit_and_native_format(self, agy_workspace: Path, agy_client: TestClient):
+        """PUT /v1/agent/permissions persists allow, ask, and deny lists to settings.json."""
+        r = agy_client.put("/v1/agent/permissions", json={
+            "permissions": {
+                "read_file(*)": "allow",
+                "command(*)": "ask",
+                "command(rm -rf)": "deny",
+            },
+        })
+        assert r.status_code == 200
+        assert r.json()["permissions"] == {
+            "read_file(*)": "allow",
+            "command(*)": "ask",
+            "command(rm -rf)": "deny",
+        }
+        cfg = json.loads((agy_workspace / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+        assert cfg["permissions"] == {
+            "allow": ["read_file(*)"],
+            "ask": ["command(*)"],
+            "deny": ["command(rm -rf)"],
+        }
+
+    def test_put_preset_ask_all(self, agy_client: TestClient):
+        """PUT /v1/agent/permissions with ask_all sets all known permissions to ask."""
+        r = agy_client.put("/v1/agent/permissions", json={"preset": "ask_all"})
+        assert r.status_code == 200
+        p = r.json()["permissions"]
+        assert all(v == "ask" for v in p.values())
+        assert "read_file(*)" in p
+
+    def test_put_preset_allow_all(self, agy_client: TestClient):
+        """PUT /v1/agent/permissions with allow_all sets all known permissions to allow."""
+        r = agy_client.put("/v1/agent/permissions", json={"preset": "allow_all"})
+        assert r.status_code == 200
+        p = r.json()["permissions"]
+        assert all(v == "allow" for v in p.values())
+        assert "command(*)" in p
+
+    def test_patch_merges(self, agy_client: TestClient):
+        """PATCH /v1/agent/permissions merges updates into existing agy permissions."""
+        agy_client.put("/v1/agent/permissions", json={"preset": "deny_all"})
+        r = agy_client.patch("/v1/agent/permissions", json={
+            "permissions": {"read_file(*)": "allow", "command(*)": "ask"},
+        })
+        assert r.status_code == 200
+        p = r.json()["permissions"]
+        assert p["read_file(*)"] == "allow"
+        assert p["command(*)"] == "ask"
+        assert p["write_file(*)"] == "deny"
+
+    def test_invalid_value_rejected(self, agy_client: TestClient):
+        """PUT /v1/agent/permissions rejects unsupported permission values with 422."""
+        r = agy_client.put("/v1/agent/permissions", json={
+            "permissions": {"command(*)": "yolo"},
+        })
+        assert r.status_code == 422
+        assert "invalid_permission_value" in r.json()["error"]["code"]
 
 
 # ===================================================================

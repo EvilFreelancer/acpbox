@@ -1,8 +1,9 @@
 """Pydantic schemas for OpenAI-style and internal request/response bodies."""
 
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_serializer
 
 
 # ----- OpenAI request/response (minimal) -----
@@ -14,9 +15,42 @@ class ChatCompletionMessagePart(BaseModel):
     image_url: dict[str, str] | None = None
 
 
+class ChatCompletionToolCallFunction(BaseModel):
+    name: str
+    arguments: str
+
+
+class ChatCompletionMessageToolCall(BaseModel):
+    id: str
+    type: Literal["function"] = "function"
+    function: ChatCompletionToolCallFunction
+
+
+class ToolFunctionDefinition(BaseModel):
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    description: str | None = None
+    parameters: dict[str, Any] | None = None
+    strict: bool | None = None
+
+    @field_validator("strict")
+    @classmethod
+    def reject_strict(cls, value: bool | None) -> bool | None:
+        if value:
+            raise ValueError("strict tool schemas are not supported")
+        return value
+
+
+class ChatCompletionTool(BaseModel):
+    type: Literal["function"] = "function"
+    function: ToolFunctionDefinition
+
+
 class ChatCompletionMessage(BaseModel):
-    role: Literal["system", "user", "assistant", "developer"]
+    role: Literal["system", "user", "assistant", "developer", "tool"]
     content: str | list[ChatCompletionMessagePart] | None = None
+    tool_calls: list[ChatCompletionMessageToolCall] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
 
 
 class CreateChatCompletionRequest(BaseModel):
@@ -27,17 +61,41 @@ class CreateChatCompletionRequest(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     metadata: dict[str, Any] | None = None
+    tools: list[ChatCompletionTool] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+
+    @field_validator("tool_choice")
+    @classmethod
+    def validate_tool_choice(cls, value: str | dict[str, Any] | None) -> str | dict[str, Any] | None:
+        if value is None or value in ("none", "auto", "required"):
+            return value
+        if isinstance(value, dict):
+            function = value.get("function")
+            name = function.get("name") if isinstance(function, dict) else None
+            if value.get("type") == "function" and isinstance(name, str):
+                if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
+                    return value
+        raise ValueError("tool_choice must be none, auto, required, or a named function")
+
 
 
 class ChatCompletionChoiceMessage(BaseModel):
     role: Literal["assistant"] = "assistant"
     content: str | None = None
+    tool_calls: list[ChatCompletionMessageToolCall] | None = None
+
+    @model_serializer
+    def _serialize(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"role": self.role, "content": self.content}
+        if self.tool_calls is not None:
+            data["tool_calls"] = [tc.model_dump() for tc in self.tool_calls]
+        return data
 
 
 class ChatCompletionChoice(BaseModel):
     index: int = 0
     message: ChatCompletionChoiceMessage
-    finish_reason: Literal["stop", "length", "content_filter"] = "stop"
+    finish_reason: Literal["stop", "length", "content_filter", "tool_calls"] = "stop"
 
 
 class Usage(BaseModel):
