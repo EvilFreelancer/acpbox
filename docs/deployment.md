@@ -1,5 +1,11 @@
 # Deployment
 
+## Recovering a release
+
+Merging a PR into `main` queues a patch tag for the merge commit, including for PRs from forks. The tagging workflow calls both publishers. Closing a PR without merging it does not create a release.
+
+If tagging failed, check the tip of `main` before running **Tag release on merge** manually on `main`. It tags the selected commit only if it has no release tag. If the tag already exists, run only the failed publisher (**Publish to PyPI** or **Publish to Docker Hub**) from `main` and enter the existing tag, for example `v0.2.3`. Both publishers require the tagged commit to be on `main`. Docker updates `latest`, major and minor aliases only for the newest release in each series.
+
 ## Docker image (acpbox only)
 
 Build from the repository root:

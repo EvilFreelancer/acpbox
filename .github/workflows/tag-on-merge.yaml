@@ -1,11 +1,12 @@
 # Tag a new SemVer version when a PR is merged into the default branch (not on direct push to main).
 # Starts from v0.1.0 if no tags exist; bumps patch (e.g. v0.1.0 -> v0.1.1) on each merge.
-# After the push of v*, publish-pypi.yaml runs (push tags filter) and uploads the wheel to PyPI.
+# Tags pushed with GITHUB_TOKEN don't trigger push workflows. Call both publishers directly.
 
 name: Tag release on merge
 
 on:
-  pull_request:
+  # Fork pull_request runs get a read-only token. Never check out the PR head here.
+  pull_request_target:
     types: [closed]
     branches:
       - main
@@ -19,7 +20,13 @@ jobs:
   tag-version:
     name: Bump and push version tag
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    concurrency:
+      group: acpbox-release-tag
+      queue: max
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true &&
+       github.event.pull_request.merge_commit_sha != '')
     permissions:
       contents: write
     outputs:
@@ -31,17 +38,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
 
-      - name: Fetch all tags
-        run: git fetch --tags
+      - name: Verify the release commit is on main
+        run: |
+          git merge-base --is-ancestor HEAD origin/main || { echo '::error::Commit is not on main'; exit 1; }
 
-      - name: Check if commit already has a tag
+      - name: Check if commit already has a release tag
         id: check
         run: |
-          if [ -n "$(git tag --points-at HEAD)" ]; then
+          if git tag --points-at HEAD | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+'; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Commit already has a tag, skipping."
+            echo "Already tagged. To retry a failed publication, run its publisher with the existing tag."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -50,9 +58,7 @@ jobs:
         id: version
         if: steps.check.outputs.skip != 'true'
         run: |
-          set -e
-          # Latest tag matching v* (SemVer), version-sorted; default v0.1.0
-          LATEST=$(git tag -l 'v*' | sort -V | tail -1 || true)
+          LATEST=$(git tag -l 'v*' --sort=version:refname | sed -nE '/^v[0-9]+\.[0-9]+\.[0-9]+$/p' | tail -1)
           if [ -z "$LATEST" ]; then
             LATEST="v0.1.0"
           fi
@@ -66,12 +72,13 @@ jobs:
 
       - name: Create and push tag
         if: steps.check.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          TAG="${{ steps.version.outputs.tag }}"
           git tag -a "$TAG" -m "Release $TAG (auto-tag on merge)"
-          git push origin "$TAG"
+          git push origin "refs/tags/$TAG"
 
   publish-pypi:
     name: Publish PyPI (after tagging)
@@ -81,7 +88,8 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/publish-pypi.yaml
-    secrets: inherit
+    secrets:
+      PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
     with:
       tag: ${{ needs.tag-version.outputs.tag }}
 
@@ -91,8 +99,9 @@ jobs:
     if: needs.tag-version.outputs.skip != 'true'
     permissions:
       contents: read
-      id-token: write
     uses: ./.github/workflows/publish-docker.yaml
-    secrets: inherit
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
       tag: ${{ needs.tag-version.outputs.tag }}

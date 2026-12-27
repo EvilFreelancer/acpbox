@@ -9,10 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, e.g. v1.2.3"
+        description: "Existing release tag (e.g. v1.2.3), required when running from a branch"
         required: false
         type: string
   workflow_call:
+    secrets:
+      PYPI_API_TOKEN:
+        required: false
     inputs:
       tag:
         description: "Release tag, e.g. v1.2.3"
@@ -28,11 +31,10 @@ defaults:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  publish:
-    name: Build and upload to PyPI
+  build:
+    name: Test and build distributions
     runs-on: ubuntu-latest
 
     steps:
@@ -42,25 +44,20 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
-      - name: Resolve release version from tag
+      - name: Verify the release tag is on main
         id: rel
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release tag must look like vMAJOR.MINOR.PATCH, got: $TAG"
+          git merge-base --is-ancestor HEAD origin/main || { echo '::error::Commit is not on main'; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '::error::Expected vMAJOR.MINOR.PATCH'; exit 1; }
+          if [[ $(git rev-parse "refs/tags/$TAG^{commit}") != $(git rev-parse HEAD) ]]; then
+            echo '::error::The release tag does not match the checkout'
             exit 1
           fi
+          VERSION="${TAG#v}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Publishing acpbox $VERSION (tag $TAG)"
-
-      - name: Ensure tag points to main
-        run: |
-          git fetch origin main
-          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
-            echo "Tagged commit is not on main, refusing to publish."
-            exit 1
-          fi
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -81,6 +78,25 @@ jobs:
         env:
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ steps.rel.outputs.version }}
         run: python -m build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Upload to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist/
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
