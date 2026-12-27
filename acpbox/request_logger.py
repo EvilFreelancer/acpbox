@@ -3,8 +3,10 @@
 import contextvars
 import json
 import logging
+import os
 import queue
 import re
+import stat
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +33,12 @@ _SENSITIVE_HEADERS = frozenset({
     "x-api-key",
 })
 _SSE_LINE_SPLIT = re.compile(r"\r\n|\n|\r")
+HTTP_BODY_LIMIT = 64 * 1024
+_QUEUE_CAPACITY = 64
+_MAX_PAYLOAD_SIZE = 256 * 1024
+_MAX_LINE_SIZE = 1024 * 1024
+_CLOSE_TIMEOUT = 1.0
+_LogEntry = tuple[str, str | None, str, dict[str, Any], bool]
 
 
 def _utc_timestamp() -> str:
@@ -44,7 +52,7 @@ def _try_parse_json(raw_text: str) -> Any:
         return None
     try:
         return json.loads(raw_text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -56,7 +64,7 @@ def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
     }
 
 
-def _parse_sse_events(raw_text: str) -> list[Any]:
+def _parse_sse_events(raw_text: str, *, truncated: bool) -> list[Any]:
     """Extract data payloads from an SSE stream, preserving Unicode line separators and multi-line events."""
     events: list[Any] = []
     data_lines: list[str] = []
@@ -70,10 +78,11 @@ def _parse_sse_events(raw_text: str) -> list[Any]:
             return
         try:
             events.append(json.loads(data))
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             events.append(data)
 
-    for line in _SSE_LINE_SPLIT.split(raw_text):
+    lines = _SSE_LINE_SPLIT.split(raw_text)
+    for line in (lines[:-1] if truncated else lines):
         if line == "":
             _flush()
             continue
@@ -83,7 +92,8 @@ def _parse_sse_events(raw_text: str) -> list[Any]:
         if chunk.startswith(" "):
             chunk = chunk[1:]
         data_lines.append(chunk)
-    _flush()
+    if not truncated:
+        _flush()
     return events
 
 
@@ -100,24 +110,83 @@ def _detect_acp_tool_kind(message: dict[str, Any]) -> str | None:
             update = params.get("update")
             if isinstance(update, dict):
                 sut = update.get("sessionUpdate")
-                if sut in _ACP_TOOL_UPDATE_KINDS:
-                    return str(sut)
+                if isinstance(sut, str) and sut in _ACP_TOOL_UPDATE_KINDS:
+                    return sut
     return None
+
+
+class _PayloadTooLarge(ValueError):
+    """The payload exceeds the logger's size or depth budget."""
+
+
+def _snapshot_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Copy JSON-shaped data, bounding retained values and work without serializing them."""
+    remaining = _MAX_PAYLOAD_SIZE
+
+    def copy(value: Any, depth: int) -> Any:
+        nonlocal remaining
+        remaining -= 32  # Include container/entry overhead and limit the number of visited nodes.
+        if isinstance(value, str):
+            remaining -= 4 * len(value)
+        elif isinstance(value, bytes):
+            remaining -= len(value)
+        elif isinstance(value, int):
+            remaining -= value.bit_length() // 8
+        if remaining < 0 or depth > 64:
+            raise _PayloadTooLarge
+        if isinstance(value, dict):
+            return {copy(k, depth + 1): copy(v, depth + 1) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [copy(v, depth + 1) for v in value]
+        if value is None or isinstance(value, (str, bytes, int, float)):
+            return value
+        raise TypeError("Request log payload must contain JSON values")
+
+    return copy(payload, 0)
+
+
+def _open_log_file(path: Path) -> int:
+    """Open without following links and let the caller validate the opened inode before writing."""
+    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+        raise OSError("Secure request log files are unsupported on this platform")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open(path.anchor, dir_flags)
+    try:
+        for directory in path.parts[1:-1]:
+            try:
+                fd = os.open(directory, dir_flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(directory, mode=0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass  # Another worker created it; the no-follow open still checks it.
+                fd = os.open(directory, dir_flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = fd
+        return os.open(
+            path.name,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=parent_fd,
+        )
+    finally:
+        os.close(parent_fd)
 
 
 class RequestLogger:
     """Thread- and process-safe JSONL writer correlating HTTP requests/responses with ACP JSON-RPC traffic."""
 
     def __init__(self, path: str | Path, *, background: bool = False) -> None:
-        self.path = Path(path).expanduser().resolve()
+        self.path = Path(path).expanduser().absolute()
         self._lock = threading.Lock()
         self._queue_lock = threading.Lock()
-        self._dir_ready = False
         self._closed = False
-        self._queue: queue.Queue[str | None] | None = None
+        self._dropped = 0
+        self._warned = False
+        self._queue: queue.Queue[_LogEntry] | None = None
         self._worker: threading.Thread | None = None
         if background:
-            self._queue = queue.Queue()
+            self._queue = queue.Queue(maxsize=_QUEUE_CAPACITY)
             self._worker = threading.Thread(
                 target=self._worker_loop,
                 name="acpbox-request-logger",
@@ -128,15 +197,14 @@ class RequestLogger:
     def _worker_loop(self) -> None:
         assert self._queue is not None
         while True:
-            line = self._queue.get()
             try:
-                if line is None:
+                entry = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                if self._closed:
                     return
-                try:
-                    with self._lock:
-                        self._write_line(line)
-                except Exception as e:
-                    logger.warning("Failed to write request log event to %s: %s", self.path, e)
+                continue
+            try:
+                self._write_entry(entry)
             finally:
                 self._queue.task_done()
 
@@ -146,35 +214,79 @@ class RequestLogger:
             self._queue.join()
 
     def close(self) -> None:
-        """Drain queued background log lines and stop the writer thread cleanly."""
+        """Stop accepting records and allow the background writer a bounded time to drain."""
         if self._queue is None or self._worker is None:
             return
         with self._queue_lock:
             if self._closed:
                 return
             self._closed = True
-            self._queue.put(None)
-        self._queue.join()
-        self._worker.join(timeout=5.0)
+        self._worker.join(timeout=_CLOSE_TIMEOUT)
+        if self._worker.is_alive():
+            logger.warning("Timed out waiting for request logger for %s", self.path)
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                self._queue.task_done()
+                self._dropped += 1
+        if self._dropped:
+            logger.warning("Dropped %d request log records for %s", self._dropped, self.path)
 
     def _write_line(self, line: str) -> None:
-        if not self._dir_ready:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._dir_ready = True
+        fd = _open_log_file(self.path)
         try:
-            fh = open(self.path, "a", encoding="utf-8", errors="replace")
-        except FileNotFoundError:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(self.path, "a", encoding="utf-8", errors="replace")
-        with fh:
-            if fcntl is not None:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                fh.write(line)
-                fh.flush()
-            finally:
+            info = os.fstat(fd)
+            if not (
+                stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+            ):
+                raise OSError("Request log must be an owned regular file with mode 0600 and one link")
+            with os.fdopen(fd, "a", encoding="utf-8", errors="replace", closefd=False) as fh:
                 if fcntl is not None:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                fh.write(line)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _format_http(payload: dict[str, Any]) -> None:
+        raw_text = payload["raw_body"].decode("utf-8", errors="replace")
+        truncated = payload.get("body_truncated", False)
+        headers = payload["headers"]
+        payload["headers"] = _redact_headers(headers)
+        payload["raw_body"] = raw_text
+        content_type = next((v.lower() for k, v in headers.items() if k.lower() == "content-type"), "")
+        if "status_code" in payload and "text/event-stream" in content_type:
+            payload["body"] = None
+            payload["sse_events"] = _parse_sse_events(raw_text, truncated=truncated)
+        else:
+            payload["body"] = None if truncated else _try_parse_json(raw_text)
+
+    def _write_entry(self, entry: _LogEntry) -> None:
+        event, request_id, timestamp, payload, http = entry
+        metadata = {"timestamp": timestamp, "event": event, "request_id": request_id}
+        try:
+            if http and not payload.get("payload_truncated"):
+                self._format_http(payload)
+            try:
+                line = (
+                    json.dumps({**payload, **metadata}, ensure_ascii=False)
+                    .replace("\u2028", "\\u2028")
+                    .replace("\u2029", "\\u2029")
+                    + "\n"
+                )
+                if len(line.encode("utf-8", errors="replace")) > _MAX_LINE_SIZE:
+                    raise _PayloadTooLarge
+            except (ValueError, RecursionError):
+                line = json.dumps({**metadata, "payload_truncated": True}) + "\n"
+            with self._lock:
+                self._write_line(line)
+        except Exception as e:
+            if not self._warned:
+                self._warned = True
+                logger.warning("Failed to write request log event to %s: %s", self.path, e)
 
     def write_event(
         self,
@@ -183,29 +295,32 @@ class RequestLogger:
         *,
         request_id: str | None = None,
     ) -> None:
-        """Append one JSONL record; serialization and I/O errors are logged as warnings and never raised."""
+        """Submit one JSONL record without waiting for a background writer."""
+        self._submit(event, payload, request_id=request_id)
+
+    def _submit(
+        self, event: str, payload: dict[str, Any], *, request_id: str | None = None, http: bool = False,
+    ) -> None:
         try:
-            record: dict[str, Any] = {
-                **payload,
-                "timestamp": _utc_timestamp(),
-                "event": event,
-                "request_id": request_id if request_id is not None else current_request_id.get(),
-            }
-            line = (
-                json.dumps(record, ensure_ascii=False, default=str)
-                .replace("\u2028", "\\u2028")
-                .replace("\u2029", "\\u2029")
-                + "\n"
-            )
+            if self._closed:
+                return
+            try:
+                payload = _snapshot_payload(payload)
+            except _PayloadTooLarge:
+                payload = {"payload_truncated": True}
+            rid = request_id if request_id is not None else current_request_id.get()
+            entry = (event[:256], rid[:256] if rid is not None else None, _utc_timestamp(), payload, http)
             if self._queue is not None:
                 with self._queue_lock:
                     if not self._closed:
-                        self._queue.put(line)
-                        return
-            with self._lock:
-                self._write_line(line)
+                        try:
+                            self._queue.put_nowait(entry)
+                        except queue.Full:
+                            self._dropped += 1
+            else:
+                self._write_entry(entry)
         except Exception as e:
-            logger.warning("Failed to write request log event %s to %s: %s", event, self.path, e)
+            logger.warning("Failed to prepare request log event for %s: %s", self.path, e)
 
     def log_http_request(
         self,
@@ -216,21 +331,23 @@ class RequestLogger:
         query_string: str,
         headers: dict[str, str],
         raw_body: bytes,
+        body_truncated: bool = False,
+        headers_truncated: bool = False,
     ) -> None:
         """Log a raw incoming HTTP request with both decoded text and parsed JSON body."""
-        raw_text = raw_body.decode("utf-8", errors="replace") if raw_body else ""
-        body = _try_parse_json(raw_text) if raw_body else None
-        self.write_event(
+        self._submit(
             "http_request",
             {
                 "method": method,
                 "path": path,
-                "query_string": query_string,
-                "headers": _redact_headers(headers),
-                "body": body,
-                "raw_body": raw_text,
+                "query_string": "[REDACTED]" if query_string else "",
+                "headers": headers,
+                "raw_body": raw_body[:HTTP_BODY_LIMIT],
+                "body_truncated": body_truncated or len(raw_body) > HTTP_BODY_LIMIT,
+                "headers_truncated": headers_truncated,
             },
             request_id=request_id,
+            http=True,
         )
 
     def log_http_response(
@@ -243,30 +360,21 @@ class RequestLogger:
         headers: dict[str, str],
         raw_body: bytes,
         duration_ms: float,
+        body_truncated: bool = False,
+        headers_truncated: bool = False,
     ) -> None:
         """Log a raw outgoing HTTP response (JSON or SSE stream) with timing metadata."""
-        raw_text = raw_body.decode("utf-8", errors="replace") if raw_body else ""
-        content_type = ""
-        for k, v in headers.items():
-            if k.lower() == "content-type":
-                content_type = v.lower()
-                break
-
         payload: dict[str, Any] = {
             "method": method,
             "path": path,
             "status_code": status_code,
-            "headers": _redact_headers(headers),
+            "headers": headers,
             "duration_ms": round(duration_ms, 3),
-            "raw_body": raw_text,
+            "raw_body": raw_body[:HTTP_BODY_LIMIT],
+            "body_truncated": body_truncated or len(raw_body) > HTTP_BODY_LIMIT,
+            "headers_truncated": headers_truncated,
         }
-        if "text/event-stream" in content_type:
-            payload["body"] = None
-            payload["sse_events"] = _parse_sse_events(raw_text)
-        else:
-            payload["body"] = _try_parse_json(raw_text) if raw_body else None
-
-        self.write_event("http_response", payload, request_id=request_id)
+        self._submit("http_response", payload, request_id=request_id, http=True)
 
     def log_acp_message(self, direction: Literal["send", "recv"], message: dict[str, Any]) -> None:
         """Log one raw ACP JSON-RPC message (send or recv) and tag tool/permission events."""

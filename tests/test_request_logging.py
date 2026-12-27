@@ -1,7 +1,9 @@
 """End-to-end HTTP and ACP stdio request/response logging tests."""
 
+import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -9,9 +11,10 @@ import pytest
 from acp.schema import TextContentBlock
 from starlette.testclient import TestClient
 
-from acpbox.acp_stdio import AcpRunner
-from acpbox.main import create_app
-from acpbox.request_logger import RequestLogger, current_request_id
+import acpbox.main as gateway
+from acpbox.acp_stdio import AcpRunner, AcpStdioError
+from acpbox.main import RequestLoggingMiddleware, create_app
+from acpbox.request_logger import HTTP_BODY_LIMIT, RequestLogger, current_request_id
 
 _FAKE_AGENT_SCRIPT = '''
 import json
@@ -66,8 +69,13 @@ for line in sys.stdin:
                 "options": [{"optionId": "approve", "kind": "allow_once", "name": "Allow once"}],
             },
         })
-        # Wait for gateway permission reply before completing tool call
+        # Bound the wait even if the gateway stops replying.
+        import signal
+        if hasattr(signal, "alarm"):
+            signal.alarm(5)
         reply_line = sys.stdin.readline()
+        if hasattr(signal, "alarm"):
+            signal.alarm(0)
         if not reply_line:
             break
         send({
@@ -360,3 +368,182 @@ async def test_acp_runner_survives_raising_message_hook(tmp_path: Path) -> None:
 
     assert text == "Done!"
     assert stop_reason == "end_turn"
+
+
+@pytest.mark.asyncio
+async def test_asgi_capture_is_bounded_without_delaying_sse_or_mixing_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Concurrent streams deliver their first chunks even while the log writer is blocked."""
+    log_path = tmp_path / "asgi.jsonl"
+    req_logger = RequestLogger(log_path, background=True)
+    release_writer = threading.Event()
+    writer_started = asyncio.Event()
+    finish_streams = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    original_write = req_logger._write_line
+    original_request, original_response = req_logger.log_http_request, req_logger.log_http_response
+    capture_sizes: list[int] = []
+    large_body = b"x" * (128 * 1024)
+    first_sse = b'data: {"first": true}\n\n'
+
+    def blocked_write(line: str) -> None:
+        loop.call_soon_threadsafe(writer_started.set)
+        assert release_writer.wait(5)
+        original_write(line)
+
+    def log_request(**kwargs: Any) -> None:
+        capture_sizes.append(len(kwargs["raw_body"]))
+        original_request(**kwargs)
+
+    def log_response(**kwargs: Any) -> None:
+        capture_sizes.append(len(kwargs["raw_body"]))
+        original_response(**kwargs)
+
+    async def stream_app(scope: dict, receive: Any, send: Any) -> None:
+        request_id = current_request_id.get()
+        assert (await receive())["body"] == large_body[:100]
+        assert (await receive())["body"] == large_body[100:]
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        await send({"type": "http.response.body", "body": first_sse, "more_body": True})
+        await finish_streams.wait()
+        assert current_request_id.get() == request_id
+        await send({"type": "http.response.body", "body": b"data: " + large_body, "more_body": False})
+
+    async def drive(path: str, delivered: asyncio.Event) -> None:
+        inputs = iter([
+            {"type": "http.request", "body": large_body[:100], "more_body": True},
+            {"type": "http.request", "body": large_body[100:]},
+        ])
+        output: list[bytes] = []
+
+        async def receive() -> dict:
+            return next(inputs)
+
+        async def send(message: dict) -> None:
+            if message["type"] == "http.response.body":
+                output.append(message["body"])
+                delivered.set()
+
+        await RequestLoggingMiddleware(stream_app, request_logger=req_logger)(
+            {
+                "type": "http", "method": "POST", "path": path, "query_string": b"token=credential",
+                "headers": [(b"x-test", b"ok"), (b"x-test", b"again"), (b"x-large", large_body)],
+            },
+            receive, send,
+        )
+        assert output == [first_sse, b"data: " + large_body]
+        assert current_request_id.get() is None
+
+    monkeypatch.setattr(req_logger, "_write_line", blocked_write)
+    monkeypatch.setattr(req_logger, "log_http_request", log_request)
+    monkeypatch.setattr(req_logger, "log_http_response", log_response)
+    first, second = asyncio.Event(), asyncio.Event()
+    tasks = [asyncio.create_task(drive("/one", first)), asyncio.create_task(drive("/two", second))]
+    try:
+        await asyncio.wait_for(asyncio.gather(writer_started.wait(), first.wait(), second.wait()), timeout=2)
+    finally:
+        finish_streams.set()
+        release_writer.set()
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+        finally:
+            await asyncio.to_thread(req_logger.close)
+
+    assert "credential" not in log_path.read_text(encoding="utf-8")
+    assert capture_sizes == [HTTP_BODY_LIMIT] * 4
+    records = _read_jsonl(log_path)
+    assert len(records) == 4
+    assert len({record["request_id"] for record in records}) == 2
+    for path in ("/one", "/two"):
+        request, response = (record for record in records if record["path"] == path)
+        assert request["request_id"] == response["request_id"]
+        assert request["body_truncated"] is response["body_truncated"] is True
+        assert request["headers_truncated"] is True
+        assert request["headers"] == {"x-test": "ok, again"}
+        assert 0 < len(request["raw_body"]) < len(large_body)
+        assert response["sse_events"] == [{"first": True}]
+
+
+@pytest.mark.asyncio
+async def test_middleware_survives_failing_log_methods(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Logging failure does not alter ASGI delivery or leak request context."""
+    req_logger = RequestLogger(tmp_path / "unused.jsonl")
+    output: list[dict] = []
+
+    def fail(**_kwargs: Any) -> None:
+        raise RuntimeError("logging failed")
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"request"}
+
+    async def send(message: dict) -> None:
+        output.append(message)
+
+    async def echo(_scope: dict, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 200})
+        await send({"type": "http.response.body", "body": (await receive())["body"]})
+
+    monkeypatch.setattr(req_logger, "log_http_request", fail)
+    monkeypatch.setattr(req_logger, "log_http_response", fail)
+    await RequestLoggingMiddleware(echo, request_logger=req_logger)(
+        {"type": "http", "method": "GET", "path": "/"}, receive, send,
+    )
+    assert output[-1]["body"] == b"request"
+    assert current_request_id.get() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start_error", [None, RuntimeError, AcpStdioError])
+async def test_lifespan_closes_logger_and_clears_runner_on_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, start_error: type[Exception] | None,
+) -> None:
+    """Even a partially started runner is stopped and the request logger is closed."""
+    _configure_env(monkeypatch, tmp_path / "unused.py", tmp_path, tmp_path / "traffic.jsonl")
+    events: list[str] = []
+
+    class StubRunner:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def start(self) -> None:
+            if start_error is not None:
+                raise start_error("start failed")
+
+        async def stop(self) -> None:
+            events.append("stop")
+            raise RuntimeError("stop failed")
+
+    monkeypatch.setattr(gateway, "AcpRunner", StubRunner)
+    app = create_app()
+    close = app.state.request_logger.close
+
+    def record_close() -> None:
+        events.append("close")
+        close()
+        raise RuntimeError("log close failed")
+
+    monkeypatch.setattr(app.state.request_logger, "close", record_close)
+    try:
+        with pytest.raises(start_error or RuntimeError, match="start failed" if start_error else "stop failed"):
+            async with gateway.lifespan(app):
+                assert start_error is None
+        assert events == ["stop", "close"]
+        assert app.state.runner is None
+    finally:
+        close()
+
+
+def test_app_remains_available_if_logger_construction_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Optional logging cannot prevent the app from starting."""
+    script = _write_fake_agent(tmp_path)
+    _configure_env(monkeypatch, script, tmp_path, tmp_path / "traffic.jsonl")
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("logging failed")
+
+    monkeypatch.setattr(gateway, "RequestLogger", fail)
+    app = create_app()
+    assert app.state.request_logger is None
+    with TestClient(app) as client:
+        assert client.get("/v1/models").status_code == 200

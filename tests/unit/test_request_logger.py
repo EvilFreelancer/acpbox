@@ -2,9 +2,15 @@
 
 import json
 import logging
+import os
+import stat
+import threading
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+import acpbox.request_logger as request_logging
 from acpbox.request_logger import RequestLogger, current_request_id
 
 
@@ -50,7 +56,7 @@ class TestRequestLogger:
         assert rec["timestamp"].endswith("Z")
         assert rec["method"] == "POST"
         assert rec["path"] == "/v1/chat/completions"
-        assert rec["query_string"] == "debug=1"
+        assert rec["query_string"] == "[REDACTED]"
         assert rec["headers"] == {"content-type": "application/json"}
         assert rec["body"] == payload
         assert rec["raw_body"] == raw_bytes.decode("utf-8")
@@ -366,3 +372,143 @@ class TestRequestLogger:
         finally:
             req_logger.close()
         assert any("Failed to write request log event" in rec.message for rec in caplog.records)
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+    @pytest.mark.parametrize("destination", ["new", "private", "public", "symlink", "parent-symlink", "hardlink"])
+    def test_only_private_regular_log_files_are_written(self, tmp_path: Path, destination: str) -> None:
+        """Never modify an insecure, linked, or non-regular destination."""
+        log_path = tmp_path / "traffic.jsonl"
+        target = tmp_path / "target.jsonl"
+        if destination in {"private", "public"}:
+            target = log_path
+        if destination != "new":
+            target.write_bytes(b"")
+            target.chmod(0o644 if destination == "public" else 0o600)
+        if destination == "symlink":
+            log_path.symlink_to(target)
+        if destination == "parent-symlink":
+            link = tmp_path / "linked-directory"
+            link.symlink_to(tmp_path, target_is_directory=True)
+            log_path = link / target.name
+        if destination == "hardlink":
+            log_path.hardlink_to(target)
+
+        RequestLogger(log_path).write_event("custom", {"ok": True})
+
+        if destination in {"new", "private"}:
+            assert _read_jsonl(log_path)[0]["ok"] is True
+            assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+        else:
+            assert target.read_bytes() == b""
+            assert stat.S_IMODE(target.stat().st_mode) == (0o644 if destination == "public" else 0o600)
+
+    def test_json_parser_limits_do_not_lose_log_events(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Deeply nested JSON is still logged as raw text in HTTP and SSE records."""
+        log_path = tmp_path / "malformed.jsonl"
+        req_logger = RequestLogger(log_path)
+        raw_body = b"[[[0]]]"
+        loads = json.loads
+
+        def limited_loads(text: str) -> Any:
+            if text == raw_body.decode():
+                raise RecursionError("JSON depth limit")
+            return loads(text)
+
+        monkeypatch.setattr(json, "loads", limited_loads)
+        req_logger.log_http_request(
+            request_id="deep", method="POST", path="/", query_string="", headers={}, raw_body=raw_body,
+        )
+        req_logger.log_http_response(
+            request_id="deep", method="POST", path="/", status_code=200,
+            headers={"content-type": "text/event-stream"}, raw_body=b"data: " + raw_body + b"\n\n", duration_ms=1,
+        )
+        req, resp = _read_jsonl(log_path)
+        assert req["body"] is None
+        assert req["raw_body"] == raw_body.decode()
+        assert resp["sse_events"] == [raw_body.decode()]
+
+    def test_oversized_and_malformed_acp_messages_are_safe(self, tmp_path: Path) -> None:
+        """Oversized ACP payloads keep only metadata; unhashable update kinds do not raise."""
+        log_path = tmp_path / "large.jsonl"
+        req_logger = RequestLogger(log_path, background=True)
+        try:
+            req_logger.log_acp_message("send", {"large": "x" * (2**20)})
+            req_logger.log_acp_message("recv", {"method": "session/update", "params": {"update": {"sessionUpdate": []}}})
+        finally:
+            req_logger.close()
+        oversized, malformed = _read_jsonl(log_path)
+        assert oversized["event"] == "acp_send"
+        assert oversized["payload_truncated"] is True
+        assert "message" not in oversized
+        assert malformed["message"]["params"]["update"]["sessionUpdate"] == []
+
+    def test_serialized_log_lines_remain_bounded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """JSON escaping cannot make the final record exceed its byte limit."""
+        log_path = tmp_path / "escaped.jsonl"
+        monkeypatch.setattr(request_logging, "_MAX_LINE_SIZE", 1024)
+        RequestLogger(log_path).write_event("custom", {"body": "\x00" * 256}, request_id="escaped")
+        (record,) = _read_jsonl(log_path)
+        assert record["request_id"] == "escaped"
+        assert record["payload_truncated"] is True
+        assert "body" not in record
+
+    def test_background_queue_drops_excess_and_never_writes_synchronously(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A blocked writer cannot backpressure producers, even with a full queue."""
+        monkeypatch.setattr(request_logging, "_QUEUE_CAPACITY", 2, raising=False)
+        req_logger = RequestLogger(tmp_path / "blocked.jsonl", background=True)
+        entered = threading.Event()
+        release = threading.Event()
+        written: list[int] = []
+
+        def blocked_write(line: str) -> None:
+            entered.set()
+            assert release.wait(5)
+            written.append(json.loads(line)["seq"])
+
+        monkeypatch.setattr(req_logger, "_write_line", blocked_write)
+        try:
+            req_logger.write_event("custom", {"seq": 0})
+            assert entered.wait(1)
+            for idx in range(1, 6):
+                req_logger.write_event("custom", {"seq": idx})
+        finally:
+            release.set()
+            req_logger.close()
+        req_logger.write_event("custom", {"seq": 6})
+        assert written == [0, 1, 2]
+
+    def test_close_is_bounded_even_when_writer_is_blocked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Shutdown can return before a blocked log write completes."""
+        monkeypatch.setattr(request_logging, "_CLOSE_TIMEOUT", 0.05, raising=False)
+        req_logger = RequestLogger(tmp_path / "blocked.jsonl", background=True)
+        entered = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+        written: list[int] = []
+
+        def blocked_write(line: str) -> None:
+            entered.set()
+            assert release.wait(5)
+            written.append(json.loads(line)["seq"])
+
+        def close() -> None:
+            req_logger.close()
+            closed.set()
+
+        monkeypatch.setattr(req_logger, "_write_line", blocked_write)
+        req_logger.write_event("custom", {"seq": 0})
+        closer = threading.Thread(target=close, daemon=True)
+        try:
+            assert entered.wait(1)
+            req_logger.write_event("custom", {"seq": 1})
+            closer.start()
+            assert closed.wait(1)
+        finally:
+            release.set()
+            closer.join(2)
+            req_logger.flush()
+        assert written == [0]
